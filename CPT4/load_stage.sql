@@ -710,7 +710,7 @@ DO $_$
 BEGIN
 	PERFORM VOCABULARY_PACK.AddFreshMAPSTO();
 	PERFORM VOCABULARY_PACK.AddFreshMapsToValue();
-	PERFORM VOCABULARY_PACK.AddPropagatedHierarchyMapsTo(null, '{CVX, RxNorm}', null);
+	PERFORM VOCABULARY_PACK.AddPropagatedHierarchyMapsTo('{SNOMED cat - CPT4, CPT4 - SNOMED cat, SNOMED - CPT4 eq, CPT4 - SNOMED eq}', '{CVX, RxNorm}', null);
 END $_$;
 
 --Deprecate 'Maps to' mappings to deprecated and upgraded concepts

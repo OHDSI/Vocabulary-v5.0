@@ -53,7 +53,8 @@ Usage:
     The tool works on its own copies rxegap_concept / rxegap_cr (= base, plus concept_stage / concept_relationship_stage in append mode):
     concepts deprecated in the stage are not used as parents, links created in the stage count as existing,
     concepts created in the stage are known (no duplicates). concept_ancestor and drug_strength are read from the base, so
-    "healthy / orphan" status reflects the last concept_ancestor build (orphans caused by deprecations of this very run are repaired in the next run).
+    "healthy / orphan" status starts from the last concept_ancestor build; concepts whose Ingredient path in it runs through links that are
+    deprecated in the stage (manual deprecations of this very run) are recognized from the effective links and treated as orphans (step 0b).
  4. devv5.GenericUpdate(); then vocabulary_pack.pConceptAncestor(); then re-run RxNorm/vocab_specific_checks/orphan_drug_concepts.sql
  Review tables stay in the current schema until the next run.
 */
@@ -83,6 +84,8 @@ BEGIN
 	RAISE NOTICE '% step 0 (working copies)', clock_timestamp();
 	DROP TABLE IF EXISTS rxegap_concept;
 	DROP TABLE IF EXISTS rxegap_cr;
+	DROP TABLE IF EXISTS rxegap_lost;
+	CREATE UNLOGGED TABLE rxegap_lost (child_id INT);
 	CREATE UNLOGGED TABLE rxegap_concept AS
 	SELECT * FROM concept WHERE vocabulary_id IN ('RxNorm', 'RxNorm Extension', 'CVX', 'ATC');
 	CREATE UNIQUE INDEX idx_rxegap_concept ON rxegap_concept (concept_id);
@@ -136,12 +139,64 @@ BEGIN
 		SELECT s.id1, s.id2, s.rel, s.valid_start_date, s.valid_end_date, s.invalid_reason
 		FROM rxegap_stg s
 		WHERE NOT EXISTS (SELECT 1 FROM rxegap_cr r WHERE r.concept_id_1 = s.id1 AND r.concept_id_2 = s.id2 AND r.relationship_id = s.rel);
+		-- ancestry-defining links that are valid in the base and deprecated in the stage (manual deprecations, deprecated concepts)
+		INSERT INTO rxegap_lost
+		SELECT DISTINCT s.id2
+		FROM rxegap_stg s
+		JOIN relationship rl ON rl.relationship_id = s.rel AND rl.defines_ancestry = 1
+		JOIN concept_relationship r ON r.concept_id_1 = s.id1 AND r.concept_id_2 = s.id2 AND r.relationship_id = s.rel AND r.invalid_reason IS NULL
+		WHERE s.invalid_reason IS NOT NULL;
 		DROP TABLE rxegap_stg;
 	END IF;
 	CREATE INDEX IF NOT EXISTS idx_rxegap_cr1 ON rxegap_cr (concept_id_1, relationship_id);
 	CREATE INDEX IF NOT EXISTS idx_rxegap_cr2 ON rxegap_cr (concept_id_2, relationship_id);
 	ANALYZE rxegap_concept;
 	ANALYZE rxegap_cr;
+
+	/*****************************************
+	* 0b. "Broken" concepts: concept_ancestor still shows a valid Ingredient above them, but only through links that are deprecated
+	*     in the stage (e.g. a same-class 'Consists of' link deprecated manually in this very run). concept_ancestor is the base of the
+	*     last build and cannot see that; the effective links (rxegap_cr) can. Such concepts are treated as having no Ingredient ancestor.
+	*****************************************/
+	DROP TABLE IF EXISTS rxegap_broken;
+	CREATE UNLOGGED TABLE rxegap_broken (concept_id INT PRIMARY KEY);
+	IF EXISTS (SELECT 1 FROM rxegap_lost) THEN
+		-- affected: the child of every lost link and all its descendants (according to the base concept_ancestor)
+		CREATE TEMP TABLE rxegap_aff AS
+		SELECT DISTINCT ca.descendant_concept_id AS id
+		FROM rxegap_lost l
+		JOIN concept_ancestor ca ON ca.ancestor_concept_id = l.child_id
+		JOIN rxegap_concept c ON c.concept_id = ca.descendant_concept_id
+			AND c.vocabulary_id IN ('RxNorm', 'RxNorm Extension')
+			AND c.invalid_reason IS NULL;
+		CREATE UNIQUE INDEX idx_rxegap_aff ON rxegap_aff (id);
+		-- walk up over the effective ancestry-defining links; broken = no valid Ingredient is reached
+		INSERT INTO rxegap_broken
+		WITH RECURSIVE up (start_id, id) AS (
+			SELECT a.id, a.id FROM rxegap_aff a
+			UNION
+			SELECT up.start_id, r.concept_id_1
+			FROM up
+			JOIN rxegap_cr r ON r.concept_id_2 = up.id
+				AND r.invalid_reason IS NULL
+				AND r.relationship_id IN (SELECT relationship_id FROM relationship WHERE defines_ancestry = 1)
+			JOIN rxegap_concept p ON p.concept_id = r.concept_id_1
+				AND p.invalid_reason IS NULL
+				AND p.vocabulary_id IN ('RxNorm', 'RxNorm Extension')
+			)
+		SELECT a.id
+		FROM rxegap_aff a
+		WHERE NOT EXISTS (
+				SELECT 1
+				FROM up
+				JOIN rxegap_concept i ON i.concept_id = up.id
+					AND i.concept_class_id = 'Ingredient'
+					AND i.invalid_reason IS NULL
+				WHERE up.start_id = a.id
+				);
+		DROP TABLE rxegap_aff;
+	END IF;
+	RAISE NOTICE 'concepts that lost their Ingredient path through links deprecated in the stage: %', (SELECT COUNT(*) FROM rxegap_broken);
 
 	/*****************************************
 	* 1. Orphans (standard drug concepts without a valid Ingredient ancestor)
@@ -196,14 +251,18 @@ BEGIN
 				AND (vc.vocabulary_id = 'CVX' OR (vc.vocabulary_id = 'ATC' AND vc.concept_code LIKE 'J07%'))
 			WHERE va.descendant_concept_id = c.concept_id
 			)
-		AND NOT EXISTS (
-			SELECT 1
-			FROM concept_ancestor ca
-			JOIN rxegap_concept ing ON ing.concept_id = ca.ancestor_concept_id
-				AND ing.concept_class_id = 'Ingredient'
-				AND ing.vocabulary_id IN ('RxNorm', 'RxNorm Extension')
-				AND ing.invalid_reason IS NULL
-			WHERE ca.descendant_concept_id = c.concept_id
+		AND (
+			-- the Ingredient path in concept_ancestor is gone in the effective links (see step 0b)
+			c.concept_id IN (SELECT b.concept_id FROM rxegap_broken b)
+			OR NOT EXISTS (
+				SELECT 1
+				FROM concept_ancestor ca
+				JOIN rxegap_concept ing ON ing.concept_id = ca.ancestor_concept_id
+					AND ing.concept_class_id = 'Ingredient'
+					AND ing.vocabulary_id IN ('RxNorm', 'RxNorm Extension')
+					AND ing.invalid_reason IS NULL
+				WHERE ca.descendant_concept_id = c.concept_id
+				)
 			)
 		-- a concept that concept_ancestor does not know yet (loaded after the last concept_ancestor build, e.g. by the RxNorm
 		-- load_stage + GenericUpdate that precede RxECleanUP) cannot be judged here; it is checked in the next run
@@ -220,7 +279,7 @@ BEGIN
 				AND r.relationship_id IN ('RxNorm is a', 'Consists of')
 				AND r.invalid_reason IS NULL
 				AND (
-					EXISTS (
+					(EXISTS (
 						SELECT 1
 						FROM concept_ancestor pa
 						JOIN rxegap_concept pi ON pi.concept_id = pa.ancestor_concept_id
@@ -229,6 +288,7 @@ BEGIN
 							AND pi.invalid_reason IS NULL
 						WHERE pa.descendant_concept_id = p.concept_id
 						)
+						AND NOT EXISTS (SELECT 1 FROM rxegap_broken b WHERE b.concept_id = p.concept_id))
 					OR (p.concept_id > 0 AND NOT EXISTS (SELECT 1 FROM concept_ancestor x WHERE x.descendant_concept_id = p.concept_id))
 					)
 			);
@@ -891,10 +951,30 @@ BEGIN
 	END LOOP;
 
 	/*****************************************
-	* 6. Match nodes to existing valid concepts (signature), to deprecated replica sources (signature), then by name
+	* 6. Match nodes to existing valid concepts (exact name, then signature), to deprecated replica sources (signature), then by name
 	*****************************************/
 	PERFORM set_config('application_name', 'RxEFillHierarchyGaps step 6', FALSE);
 	RAISE NOTICE '% step 6', clock_timestamp();
+	-- exact name first: a valid concept of the same class with the same (normalized) name as the node wins over a signature match.
+	-- The signature ignores ingredients that are not in drug_strength (herbs / extracts etc.), so e.g. the Form 'Artemisia absinthium extract / Ascorbic Acid Oral Capsule'
+	-- has the same signature as 'ascorbic acid Oral Capsule' and must not be taken for it
+	UPDATE rxegap_node n
+	SET concept_id = x.concept_id
+	FROM (
+		SELECT nn.key,
+			(ARRAY_AGG(u.concept_id ORDER BY (u.vocabulary_id = 'RxNorm') DESC, u.concept_id))[1] AS concept_id
+		FROM rxegap_node nn
+		CROSS JOIN LATERAL (SELECT dev_rxnorm.compare_custom_english(REGEXP_REPLACE(nn.name, '\mInhalant\M', 'Inhalation', 'gi')) AS norm) nm
+		JOIN rxegap_uname u ON u.concept_class_id = nn.concept_class_id
+			AND u.norm = nm.norm
+		WHERE nn.concept_id IS NULL
+			AND nn.name IS NOT NULL
+			AND nn.concept_class_id <> 'Ingredient'
+		GROUP BY nn.key
+		) x
+	WHERE x.key = n.key
+		AND n.concept_id IS NULL;
+
 	UPDATE rxegap_node n
 	SET concept_id = m.concept_id
 	FROM (
@@ -1036,6 +1116,7 @@ BEGIN
 	FROM rxegap_node n
 	WHERE n.concept_id IS NOT NULL
 		AND NOT EXISTS (SELECT 1 FROM rxegap_orphan o WHERE o.concept_id = n.concept_id)
+		AND NOT EXISTS (SELECT 1 FROM rxegap_broken b WHERE b.concept_id = n.concept_id)
 		AND EXISTS (
 			SELECT 1
 			FROM concept_ancestor ca
@@ -1079,6 +1160,7 @@ BEGIN
 			-- Its own parents may legitimately differ from the derived ones (e.g. a salt-form Comp instead of the base-ingredient Comp)
 			WHEN cn.concept_id IS NOT NULL
 				AND NOT EXISTS (SELECT 1 FROM rxegap_orphan o WHERE o.concept_id = cn.concept_id)
+				AND NOT EXISTS (SELECT 1 FROM rxegap_broken b WHERE b.concept_id = cn.concept_id)
 				AND EXISTS (
 					SELECT 1
 					FROM concept_ancestor ca

@@ -48,8 +48,16 @@ Discussed in https://github.com/OHDSI/Vocabulary-v5.0/issues/1320
   English names, OMOP formatting and mappings are added by OHDSI contributors.
 
 Update of JNHI_Drug
-TODO
+
+Prerequisites:
+- Schema DevV5 with copies of tables concept, concept_relationship and concept_synonym from ProdV5, fully indexed.
+- The vocabulary JNHI_Drug registered with VOCABULARY_PACK.AddNewVocabulary (first release only).
+- English names for all codes in concept_manual (concept_name, with vocabulary_id = 'JNHI_Drug').
+  load_stage.sql stops with an error if a concept still has only its Japanese name.
+- Working directory JNHI_Drug.
+
 1. Run create_source_tables.sql
-2. Download the latest source files and load them into the source table
+2. Download the latest source files (_01 to _04) and load them into sources.jnhi_drug,
+   filling source_file, vocabulary_date (publication date) and vocabulary_version (e.g. 'JNHI_Drug 2026-12-04')
 3. Run load_stage.sql
 4. Run generic_update: devv5.GenericUpdate();

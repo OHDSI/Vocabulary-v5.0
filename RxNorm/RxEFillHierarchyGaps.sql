@@ -8,6 +8,7 @@ AS
 $BODY$
 
 /*
+[RxE orphans only; missing levels are first filled from the descendants (step 2c), then the usual logic]
 Restores the drug hierarchy (Ingredient > Comp/Form > Drug > Quant/Box > Marketed Product) for "orphan" standard
 RxNorm / RxNorm Extension drug concepts, i.e. concepts without a valid Ingredient among their ancestors in concept_ancestor.
 
@@ -23,7 +24,7 @@ No-duplicates guarantees for newly created RxNorm Extension concepts:
  - within the run: nodes needed by several orphans are created once
 Attributes are never invented: every new concept takes its attributes from the orphan (drug_strength, dose form, brand name, supplier).
 Orphans have often lost these attribute links while the name still carries them: they are restored from the name (exact match with an
-existing Dose Form / Brand Name / Supplier concept, see step 2b), listed in rxe_gap_attr_link and written for the orphan in the real run.
+existing Dose Form / Brand Name / Supplier concept, see step 2b), listed in rxe_gap2_attr_link and written for the orphan in the real run.
 If a deprecated RxNorm/RxE concept with the same signature exists, its name is replicated; otherwise the name is derived from the
 orphan's name by removing the dropped attribute (supplier / box / brand / quantity / dose form), keeping the RxNorm naming convention.
 
@@ -42,9 +43,9 @@ Orphans that cannot be fixed safely are listed in the plan with a MANUAL_* scena
 
 Usage:
  1. concept_ancestor must be built (devv5.FastRecreateSchema(include_concept_ancestor=>true) or pConceptAncestor)
- 2. dry run (default) - only fills the review tables rxe_gap_plan and rxe_gap_new_concept:
+ 2. dry run (default) - only fills the review tables rxe_gap2_plan and rxe_gap2_new_concept:
     DO $_$ BEGIN PERFORM vocabulary_pack.RxEFillHierarchyGaps(); END $_$;
-    SELECT * FROM rxe_gap_plan ORDER BY scenario, orphan_class, orphan_concept_id;
+    SELECT * FROM rxe_gap2_plan ORDER BY scenario, orphan_class, orphan_concept_id;
  3. real run - fills the stage tables (they are truncated first, like RxECleanUP):
     DO $_$ BEGIN PERFORM vocabulary_pack.RxEFillHierarchyGaps(pDryRun=>FALSE); END $_$;
  3b. inside RxECleanUP (after step 9, i.e. after all manual changes are applied to the stage):
@@ -56,7 +57,17 @@ Usage:
     "healthy / orphan" status starts from the last concept_ancestor build; concepts whose Ingredient path in it runs through links that are
     deprecated in the stage (manual deprecations of this very run) are recognized from the effective links and treated as orphans (step 0b).
  4. devv5.GenericUpdate(); then vocabulary_pack.pConceptAncestor(); then re-run RxNorm/vocab_specific_checks/orphan_drug_concepts.sql
- Review tables stay in the current schema until the next run.
+ Review tables stay in the current schema until the next run. Step timings of every run are kept in rxe_gap2_run_log.
+
+Lost links and lost levels (steps 0, 0b, 0c) - why they exist:
+ GenericUpdate #1 runs BEFORE RxECleanUP, so a link deprecated manually is already deprecated in the base concept_relationship, while concept_ancestor
+ (the last build) still shows the old path. A deprecated stage link therefore counts as "lost" if it is valid in the base OR concept_ancestor still has
+ the parent above the child (rxegap_lost: child, parent).
+ 0b: a concept that reaches no Ingredient over the effective links any more is "broken" and is treated as an orphan.
+ 0c: an RxE concept that lost its only parent of a required class (rxegap_lostlvl; e.g. a Branded Drug whose Clinical Drug link was deprecated) is
+     treated as an orphan too, even if another route (e.g. its Branded Drug Comp) still reaches an Ingredient: the orphan filter of step 1 skips the
+     "has a valid parent that is in the hierarchy" exclusion for these concepts. A Marketed Product is fine with a valid parent of any drug class.
+ Only the relationships the tool reads are copied into rxegap_cr (hierarchy, attribute, replacement links).
 */
 
 DECLARE
@@ -67,10 +78,13 @@ DECLARE
 	iter INT := 0;
 	n INT;
 	iMaxOmop INT;
+	runTs TIMESTAMPTZ := clock_timestamp();
 BEGIN
 	IF NOT EXISTS (SELECT 1 FROM concept_ancestor LIMIT 1) THEN
 		RAISE EXCEPTION 'concept_ancestor is empty';
 	END IF;
+	-- run history: one row per step and run (survives the run, unlike the working tables), to see where the time goes
+	CREATE TABLE IF NOT EXISTS rxe_gap2_run_log (run_ts TIMESTAMPTZ, step_ts TIMESTAMPTZ, step TEXT);
 
 	/*****************************************
 	* 0. Working copies of concept and concept_relationship (rxegap_concept, rxegap_cr)
@@ -82,16 +96,31 @@ BEGIN
 	*      - relationships of concept_relationship_stage are applied in both directions.
 	*****************************************/
 	RAISE NOTICE '% step 0 (working copies)', clock_timestamp();
+	INSERT INTO rxe_gap2_run_log VALUES (runTs, clock_timestamp(), 'step 0 (working copies)');
 	DROP TABLE IF EXISTS rxegap_concept;
 	DROP TABLE IF EXISTS rxegap_cr;
 	DROP TABLE IF EXISTS rxegap_lost;
-	CREATE UNLOGGED TABLE rxegap_lost (child_id INT);
+	CREATE UNLOGGED TABLE rxegap_lost (child_id INT, parent_id INT);
 	CREATE UNLOGGED TABLE rxegap_concept AS
 	SELECT * FROM concept WHERE vocabulary_id IN ('RxNorm', 'RxNorm Extension', 'CVX', 'ATC');
 	CREATE UNIQUE INDEX idx_rxegap_concept ON rxegap_concept (concept_id);
 	CREATE INDEX idx_rxegap_concept_code ON rxegap_concept (vocabulary_id, concept_code);
+	-- only the relationships the tool reads (hierarchy, attributes, replacements): 'Maps to' / 'Mapped from' / indications / SPL etc.
+	-- are about 40% of the rows and are never used here
 	CREATE UNLOGGED TABLE rxegap_cr AS
-	SELECT r.* FROM concept_relationship r JOIN rxegap_concept c ON c.concept_id = r.concept_id_1;
+	WITH relset AS (
+		SELECT relationship_id FROM relationship WHERE defines_ancestry = 1
+		UNION
+		SELECT reverse_relationship_id FROM relationship WHERE defines_ancestry = 1
+		UNION
+		SELECT UNNEST(ARRAY[cDF_REL, cBN_REL, cMF_REL, 'Concept replaced by', 'Marketed form of', 'Quantified form of', 'RxNorm inverse is a', 'RxNorm is a',
+			'Consists of', 'Constitutes', 'Has tradename', 'Tradename of', 'Has marketed form', 'Has quantified form', 'Available as box', 'Box of',
+			'RxNorm ing of', 'RxNorm has ing', 'RxNorm dose form of', 'RxNorm has dose form', 'Brand name of', 'Has brand name', 'Supplier of', 'Has supplier'])
+		)
+	SELECT r.*
+	FROM concept_relationship r
+	JOIN rxegap_concept c ON c.concept_id = r.concept_id_1
+	WHERE r.relationship_id IN (SELECT relationship_id FROM relset);
 
 	IF pAppend THEN
 		-- concepts changed in the stage
@@ -141,11 +170,16 @@ BEGIN
 		WHERE NOT EXISTS (SELECT 1 FROM rxegap_cr r WHERE r.concept_id_1 = s.id1 AND r.concept_id_2 = s.id2 AND r.relationship_id = s.rel);
 		-- ancestry-defining links that are valid in the base and deprecated in the stage (manual deprecations, deprecated concepts)
 		INSERT INTO rxegap_lost
-		SELECT DISTINCT s.id2
+		SELECT DISTINCT s.id2, s.id1
 		FROM rxegap_stg s
 		JOIN relationship rl ON rl.relationship_id = s.rel AND rl.defines_ancestry = 1
-		JOIN concept_relationship r ON r.concept_id_1 = s.id1 AND r.concept_id_2 = s.id2 AND r.relationship_id = s.rel AND r.invalid_reason IS NULL
-		WHERE s.invalid_reason IS NOT NULL;
+		LEFT JOIN concept_relationship r ON r.concept_id_1 = s.id1 AND r.concept_id_2 = s.id2 AND r.relationship_id = s.rel AND r.invalid_reason IS NULL
+		WHERE s.invalid_reason IS NOT NULL
+			AND (
+				r.concept_id_1 IS NOT NULL
+				-- already deprecated in the base (GenericUpdate #1 runs before this function), but the last concept_ancestor build still reflects the link
+				OR EXISTS (SELECT 1 FROM concept_ancestor ca WHERE ca.ancestor_concept_id = s.id1 AND ca.descendant_concept_id = s.id2)
+				);
 		DROP TABLE rxegap_stg;
 	END IF;
 	CREATE INDEX IF NOT EXISTS idx_rxegap_cr1 ON rxegap_cr (concept_id_1, relationship_id);
@@ -160,6 +194,8 @@ BEGIN
 	*****************************************/
 	DROP TABLE IF EXISTS rxegap_broken;
 	CREATE UNLOGGED TABLE rxegap_broken (concept_id INT PRIMARY KEY);
+	DROP TABLE IF EXISTS rxegap_lostlvl;
+	CREATE UNLOGGED TABLE rxegap_lostlvl (child_id INT PRIMARY KEY);
 	IF EXISTS (SELECT 1 FROM rxegap_lost) THEN
 		-- affected: the child of every lost link and all its descendants (according to the base concept_ancestor)
 		CREATE TEMP TABLE rxegap_aff AS
@@ -195,6 +231,48 @@ BEGIN
 				WHERE up.start_id = a.id
 				);
 		DROP TABLE rxegap_aff;
+
+		-- RxE concepts that lost their only parent of a required class (e.g. a Branded Drug or Marketed Product whose Clinical Drug link is deprecated
+		-- in the stage, while another route still reaches an Ingredient): treated as orphans too, so that the missing level is restored
+		DROP TABLE IF EXISTS rxegap_lc;
+		DROP TABLE IF EXISTS rxegap_lc_ok;
+		CREATE TEMP TABLE rxegap_lc AS
+		SELECT DISTINCT l.child_id, c.concept_class_id AS child_class, p.concept_class_id AS parent_class
+		FROM rxegap_lost l
+		JOIN rxegap_concept c ON c.concept_id = l.child_id AND c.invalid_reason IS NULL AND c.vocabulary_id = 'RxNorm Extension'
+		JOIN rxegap_concept p ON p.concept_id = l.parent_id
+		WHERE (c.concept_class_id, p.concept_class_id) IN (
+				('Clinical Drug', 'Clinical Drug Form'), ('Branded Drug Form', 'Clinical Drug Form'), ('Branded Drug Comp', 'Clinical Drug Comp'),
+				('Branded Drug', 'Clinical Drug'), ('Quant Clinical Drug', 'Clinical Drug'), ('Quant Branded Drug', 'Branded Drug'),
+				('Clinical Drug Box', 'Clinical Drug'), ('Branded Drug Box', 'Branded Drug'), ('Quant Clinical Box', 'Quant Clinical Drug'),
+				('Quant Branded Box', 'Quant Branded Drug'), ('Marketed Product', 'Clinical Drug'), ('Marketed Product', 'Branded Drug'),
+				('Marketed Product', 'Clinical Drug Box'), ('Marketed Product', 'Branded Drug Box'), ('Marketed Product', 'Quant Clinical Drug'),
+				('Marketed Product', 'Quant Branded Drug'), ('Marketed Product', 'Quant Clinical Box'), ('Marketed Product', 'Quant Branded Box')
+				);
+		ANALYZE rxegap_lc;
+		RAISE NOTICE '% step 0c: lost links of required parent classes: %', clock_timestamp(), (SELECT COUNT(*) FROM rxegap_lc);
+		INSERT INTO rxe_gap2_run_log VALUES (runTs, clock_timestamp(), 'step 0c: lost links of required classes');
+		-- valid parents of the required classes, found per concept (small set of concepts)
+		CREATE TEMP TABLE rxegap_lc_ok AS
+		SELECT DISTINCT x.child_id, x.parent_class
+		FROM rxegap_lc x
+		JOIN rxegap_cr r ON r.concept_id_2 = x.child_id AND r.invalid_reason IS NULL
+		JOIN rxegap_concept q ON q.concept_id = r.concept_id_1
+			AND (q.concept_class_id = x.parent_class
+				-- a Marketed Product may hang under any drug level: a valid parent of another drug class is as good as the lost one
+				OR (x.child_class = 'Marketed Product' AND q.concept_class_id IN ('Clinical Drug', 'Branded Drug', 'Clinical Drug Box', 'Branded Drug Box',
+					'Quant Clinical Drug', 'Quant Branded Drug', 'Quant Clinical Box', 'Quant Branded Box')))
+			AND q.invalid_reason IS NULL
+			AND q.vocabulary_id IN ('RxNorm', 'RxNorm Extension')
+		JOIN relationship rl ON rl.relationship_id = r.relationship_id AND rl.defines_ancestry = 1;
+		INSERT INTO rxegap_lostlvl
+		SELECT DISTINCT x.child_id
+		FROM rxegap_lc x
+		WHERE NOT EXISTS (SELECT 1 FROM rxegap_lc_ok k WHERE k.child_id = x.child_id AND k.parent_class = x.parent_class)
+		ON CONFLICT DO NOTHING;
+		INSERT INTO rxegap_broken SELECT child_id FROM rxegap_lostlvl ON CONFLICT DO NOTHING;
+		DROP TABLE rxegap_lc_ok;
+		DROP TABLE rxegap_lc;
 	END IF;
 	RAISE NOTICE 'concepts that lost their Ingredient path through links deprecated in the stage: %', (SELECT COUNT(*) FROM rxegap_broken);
 
@@ -203,6 +281,7 @@ BEGIN
 	*****************************************/
 	PERFORM set_config('application_name', 'RxEFillHierarchyGaps step 1', FALSE);
 	RAISE NOTICE '% step 1', clock_timestamp();
+	INSERT INTO rxe_gap2_run_log VALUES (runTs, clock_timestamp(), 'step 1');
 	-- ingredients that are not true ingredients / biologics / herbs / mixtures (reviewed list, by ingredient name); used for drug-level orphans (by drug_strength) and for Branded Drug Forms (by their children)
 	DROP TABLE IF EXISTS rxegap_excl_ing;
 	CREATE UNLOGGED TABLE rxegap_excl_ing AS
@@ -219,7 +298,7 @@ BEGIN
 	CREATE UNLOGGED TABLE rxegap_orphan AS
 	SELECT c.concept_id, c.concept_code, c.concept_name, c.concept_class_id, c.vocabulary_id
 	FROM rxegap_concept c
-	WHERE c.vocabulary_id IN ('RxNorm', 'RxNorm Extension')
+	WHERE c.vocabulary_id = 'RxNorm Extension'
 		AND c.domain_id = 'Drug'
 		AND c.standard_concept = 'S'
 		AND c.invalid_reason IS NULL
@@ -270,7 +349,7 @@ BEGIN
 		-- a valid link to a valid parent that is already in the hierarchy puts the concept in the hierarchy as well:
 		-- the parent sits below a valid Ingredient (e.g. a manual link from concept_relationship_manual that concept_ancestor
 		-- does not reflect yet) or the parent is new for concept_ancestor (see above): not an orphan
-		AND NOT EXISTS (
+		AND (c.concept_id IN (SELECT l.child_id FROM rxegap_lostlvl l) OR NOT EXISTS (
 			SELECT 1
 			FROM rxegap_cr r
 			JOIN rxegap_concept p ON p.concept_id = r.concept_id_2
@@ -291,7 +370,7 @@ BEGIN
 						AND NOT EXISTS (SELECT 1 FROM rxegap_broken b WHERE b.concept_id = p.concept_id))
 					OR (p.concept_id > 0 AND NOT EXISTS (SELECT 1 FROM concept_ancestor x WHERE x.descendant_concept_id = p.concept_id))
 					)
-			);
+			));
 	CREATE UNIQUE INDEX idx_rxegap_orphan ON rxegap_orphan (concept_id);
 	RAISE NOTICE 'orphans (excluded: vaccines, biologics, herbs/extracts/preparations/venoms, reviewed ingredient list): %', (SELECT COUNT(*) FROM rxegap_orphan);
 
@@ -301,6 +380,7 @@ BEGIN
 	*****************************************/
 	PERFORM set_config('application_name', 'RxEFillHierarchyGaps step 2', FALSE);
 	RAISE NOTICE '% step 2', clock_timestamp();
+	INSERT INTO rxe_gap2_run_log VALUES (runTs, clock_timestamp(), 'step 2');
 	DROP TABLE IF EXISTS rxegap_rl;
 	CREATE UNLOGGED TABLE rxegap_rl AS
 	SELECT * FROM (
@@ -336,6 +416,167 @@ BEGIN
 	) AS t (parent_class, rel, child_class);
 
 	/*****************************************
+	* 2c. [variant 2] Missing hierarchy levels of the RxE orphans, filled from their descendants.
+	*     For every RxE orphan the direct parent classes of the golden branch are checked (rxegap_req_parent); where the orphan has no valid
+	*     link to a parent of that class, the descendants of the orphan are searched for an existing connection to a parent of the missing
+	*     class (e.g. a Branded Drug nested under an orphan Branded Drug Form is linked to a Clinical Drug Form through its Clinical Drug).
+	*     If exactly one healthy candidate is found, the orphan is linked to it (rxe_gap2_desc_link, status LINK; the link is also added to
+	*     rxegap_cr so that the rest of the tool sees it); several candidates -> AMBIGUOUS, none -> NO_CANDIDATE: the usual logic (steps 5-7) applies.
+	*****************************************/
+	PERFORM set_config('application_name', 'RxEFillHierarchyGaps step 2c', FALSE);
+	RAISE NOTICE '% step 2c (variant 2: levels from descendants)', clock_timestamp();
+	INSERT INTO rxe_gap2_run_log VALUES (runTs, clock_timestamp(), 'step 2c (variant 2: levels from descendants)');
+	DROP TABLE IF EXISTS rxegap_req_parent;
+	CREATE UNLOGGED TABLE rxegap_req_parent AS
+	SELECT * FROM (
+		VALUES
+		('Clinical Drug', 'Clinical Drug Form'),
+		('Branded Drug Form', 'Clinical Drug Form'),
+		('Branded Drug Comp', 'Clinical Drug Comp'),
+		('Branded Drug', 'Clinical Drug'),
+		('Branded Drug', 'Branded Drug Form'),
+		('Quant Clinical Drug', 'Clinical Drug'),
+		('Quant Branded Drug', 'Branded Drug'),
+		('Clinical Drug Box', 'Clinical Drug'),
+		('Branded Drug Box', 'Branded Drug'),
+		('Quant Clinical Box', 'Quant Clinical Drug'),
+		('Quant Branded Box', 'Quant Branded Drug')
+	) AS t (child_class, parent_class);
+
+	-- valid hierarchy edges between valid RxNorm / RxE concepts (parent -> child), effective links
+	DROP TABLE IF EXISTS rxegap_hedge;
+	CREATE UNLOGGED TABLE rxegap_hedge AS
+	SELECT r.concept_id_1 AS parent_id, r.concept_id_2 AS child_id, rl.parent_class, rl.child_class, rl.rel
+	FROM rxegap_rl rl
+	JOIN rxegap_cr r ON r.relationship_id = rl.rel AND r.invalid_reason IS NULL
+	JOIN rxegap_concept p ON p.concept_id = r.concept_id_1 AND p.concept_class_id = rl.parent_class AND p.invalid_reason IS NULL AND p.vocabulary_id IN ('RxNorm', 'RxNorm Extension')
+	JOIN rxegap_concept c ON c.concept_id = r.concept_id_2 AND c.concept_class_id = rl.child_class AND c.invalid_reason IS NULL AND c.vocabulary_id IN ('RxNorm', 'RxNorm Extension');
+	CREATE INDEX idx_rxegap_hedge_p ON rxegap_hedge (parent_id);
+	CREATE INDEX idx_rxegap_hedge_c ON rxegap_hedge (child_id);
+
+	-- missing levels
+	DROP TABLE IF EXISTS rxegap_missing;
+	CREATE UNLOGGED TABLE rxegap_missing AS
+	SELECT o.concept_id AS orphan_id, o.concept_class_id AS orphan_class, rp.parent_class, rl.rel
+	FROM rxegap_orphan o
+	JOIN rxegap_req_parent rp ON rp.child_class = o.concept_class_id
+	JOIN rxegap_rl rl ON rl.child_class = rp.child_class AND rl.parent_class = rp.parent_class
+	WHERE NOT EXISTS (
+			SELECT 1 FROM rxegap_hedge h
+			WHERE h.child_id = o.concept_id AND h.parent_class = rp.parent_class
+			);
+	CREATE INDEX idx_rxegap_missing ON rxegap_missing (orphan_id);
+
+	-- descendants of the orphans that have a missing level
+	DROP TABLE IF EXISTS rxegap_desc;
+	CREATE UNLOGGED TABLE rxegap_desc AS
+	WITH RECURSIVE d (orphan_id, id) AS (
+		SELECT m.orphan_id, h.child_id
+		FROM (SELECT DISTINCT orphan_id FROM rxegap_missing) m
+		JOIN rxegap_hedge h ON h.parent_id = m.orphan_id
+		UNION
+		SELECT d.orphan_id, h.child_id
+		FROM d
+		JOIN rxegap_hedge h ON h.parent_id = d.id
+		)
+	SELECT orphan_id, id AS desc_id FROM d;
+	CREATE INDEX idx_rxegap_desc ON rxegap_desc (orphan_id);
+
+	-- ancestors of the descendants (never through the orphan itself)
+	DROP TABLE IF EXISTS rxegap_up;
+	CREATE UNLOGGED TABLE rxegap_up AS
+	WITH RECURSIVE u (orphan_id, desc_id, id) AS (
+		SELECT d.orphan_id, d.desc_id, d.desc_id FROM rxegap_desc d
+		UNION
+		SELECT u.orphan_id, u.desc_id, h.parent_id
+		FROM u
+		JOIN rxegap_hedge h ON h.child_id = u.id
+		WHERE h.parent_id <> u.orphan_id
+		)
+	SELECT u.orphan_id, u.desc_id, u.id FROM u WHERE u.id <> u.desc_id;
+	CREATE INDEX idx_rxegap_up ON rxegap_up (orphan_id, id);
+
+	DROP TABLE IF EXISTS rxe_gap2_desc_link;
+	CREATE TABLE rxe_gap2_desc_link AS
+	WITH cand AS (
+		SELECT m.orphan_id, m.orphan_class, m.parent_class, m.rel, u.id AS candidate_id, COUNT(DISTINCT u.desc_id) AS supporting_descendants
+		FROM rxegap_missing m
+		JOIN rxegap_up u ON u.orphan_id = m.orphan_id
+		JOIN rxegap_concept c ON c.concept_id = u.id
+			AND c.concept_class_id = m.parent_class
+			AND c.invalid_reason IS NULL
+			AND c.vocabulary_id IN ('RxNorm', 'RxNorm Extension')
+		JOIN rxegap_orphan oo ON oo.concept_id = m.orphan_id
+		WHERE NOT EXISTS (SELECT 1 FROM rxegap_orphan o2 WHERE o2.concept_id = c.concept_id)
+			AND NOT EXISTS (SELECT 1 FROM rxegap_broken b WHERE b.concept_id = c.concept_id)
+			-- a link between the two that is deprecated in the stage (e.g. manually) is not revived
+			AND NOT EXISTS (
+				SELECT 1
+				FROM concept_relationship_stage s
+				WHERE s.invalid_reason IS NOT NULL
+					AND ((s.concept_code_1 = c.concept_code AND s.vocabulary_id_1 = c.vocabulary_id AND s.concept_code_2 = oo.concept_code AND s.vocabulary_id_2 = oo.vocabulary_id)
+						OR (s.concept_code_1 = oo.concept_code AND s.vocabulary_id_1 = oo.vocabulary_id AND s.concept_code_2 = c.concept_code AND s.vocabulary_id_2 = c.vocabulary_id))
+				)
+			AND EXISTS (
+				SELECT 1
+				FROM concept_ancestor ca
+				JOIN rxegap_concept i ON i.concept_id = ca.ancestor_concept_id
+					AND i.concept_class_id = 'Ingredient'
+					AND i.invalid_reason IS NULL
+				WHERE ca.descendant_concept_id = c.concept_id
+				)
+		GROUP BY m.orphan_id, m.orphan_class, m.parent_class, m.rel, u.id
+		),
+	cnt AS (
+		SELECT orphan_id, parent_class, COUNT(*) AS n FROM cand GROUP BY orphan_id, parent_class
+		)
+	SELECT m.orphan_id AS orphan_concept_id,
+		o.concept_code AS orphan_concept_code,
+		o.concept_name AS orphan_concept_name,
+		m.orphan_class,
+		m.parent_class AS missing_parent_class,
+		m.rel AS relationship_id, -- parent -> orphan
+		c.candidate_id,
+		cc.concept_name AS candidate_name,
+		cc.vocabulary_id AS candidate_vocabulary_id,
+		c.supporting_descendants,
+		(SELECT COUNT(*) FROM rxegap_desc d WHERE d.orphan_id = m.orphan_id) AS total_descendants,
+		COALESCE(n.n, 0) AS candidates,
+		CASE WHEN COALESCE(n.n, 0) = 1 THEN 'LINK' WHEN COALESCE(n.n, 0) > 1 THEN 'AMBIGUOUS' ELSE 'NO_CANDIDATE' END AS status
+	FROM rxegap_missing m
+	JOIN rxegap_orphan o ON o.concept_id = m.orphan_id
+	LEFT JOIN cand c ON c.orphan_id = m.orphan_id AND c.parent_class = m.parent_class
+	LEFT JOIN cnt n ON n.orphan_id = m.orphan_id AND n.parent_class = m.parent_class
+	LEFT JOIN rxegap_concept cc ON cc.concept_id = c.candidate_id;
+
+	-- the new links count as existing for the rest of the tool (both directions)
+	-- (a link that exists but is deprecated is reactivated, as the stage row will do in GenericUpdate)
+	DROP TABLE IF EXISTS rxegap_dlpair;
+	CREATE UNLOGGED TABLE rxegap_dlpair AS
+	SELECT l.candidate_id AS id1, l.orphan_concept_id AS id2, l.relationship_id AS rel
+	FROM rxe_gap2_desc_link l
+	WHERE l.status = 'LINK'
+	UNION
+	SELECT l.orphan_concept_id, l.candidate_id, rr.reverse_relationship_id
+	FROM rxe_gap2_desc_link l
+	JOIN relationship rr ON rr.relationship_id = l.relationship_id
+	WHERE l.status = 'LINK';
+	UPDATE rxegap_cr r
+	SET valid_start_date = CURRENT_DATE, valid_end_date = cEND, invalid_reason = NULL
+	FROM rxegap_dlpair x
+	WHERE r.concept_id_1 = x.id1 AND r.concept_id_2 = x.id2 AND r.relationship_id = x.rel;
+	INSERT INTO rxegap_cr (concept_id_1, concept_id_2, relationship_id, valid_start_date, valid_end_date, invalid_reason)
+	SELECT x.id1, x.id2, x.rel, CURRENT_DATE, cEND, NULL
+	FROM rxegap_dlpair x
+	WHERE NOT EXISTS (SELECT 1 FROM rxegap_cr r WHERE r.concept_id_1 = x.id1 AND r.concept_id_2 = x.id2 AND r.relationship_id = x.rel);
+	DROP TABLE rxegap_dlpair;
+	RAISE NOTICE 'missing levels: %, linked from descendants: %, ambiguous: %, no candidate: %',
+		(SELECT COUNT(*) FROM rxegap_missing),
+		(SELECT COUNT(*) FROM rxe_gap2_desc_link WHERE status = 'LINK'),
+		(SELECT COUNT(*) FROM rxe_gap2_desc_link WHERE status = 'AMBIGUOUS'),
+		(SELECT COUNT(*) FROM rxe_gap2_desc_link WHERE status = 'NO_CANDIDATE');
+
+	/*****************************************
 	* 2b. Orphans have often lost their attribute links (dose form, brand name, supplier) while the name still carries them.
 	*     Restore them from the name: dose form = longest Dose Form name that ends the name (before [brand] / Box of N / by supplier),
 	*     brand name = text in [...], supplier = text after ' by '. Only exact (case-insensitive) matches with an existing
@@ -344,6 +585,7 @@ BEGIN
 	*****************************************/
 	PERFORM set_config('application_name', 'RxEFillHierarchyGaps step 2b', FALSE);
 	RAISE NOTICE '% step 2b', clock_timestamp();
+	INSERT INTO rxe_gap2_run_log VALUES (runTs, clock_timestamp(), 'step 2b');
 	DROP TABLE IF EXISTS rxegap_attrdict;
 	CREATE UNLOGGED TABLE rxegap_attrdict AS
 	SELECT c.concept_id,
@@ -421,6 +663,7 @@ BEGIN
 	*****************************************/
 	PERFORM set_config('application_name', 'RxEFillHierarchyGaps step 3', FALSE);
 	RAISE NOTICE '% step 3', clock_timestamp();
+	INSERT INTO rxe_gap2_run_log VALUES (runTs, clock_timestamp(), 'step 3');
 	DROP TABLE IF EXISTS rxegap_ds_raw;
 	CREATE UNLOGGED TABLE rxegap_ds_raw AS
 	SELECT ds.*
@@ -582,6 +825,7 @@ BEGIN
 	*****************************************/
 	PERFORM set_config('application_name', 'RxEFillHierarchyGaps step 4', FALSE);
 	RAISE NOTICE '% step 4', clock_timestamp();
+	INSERT INTO rxe_gap2_run_log VALUES (runTs, clock_timestamp(), 'step 4');
 	DROP TABLE IF EXISTS rxegap_ds;
 	CREATE UNLOGGED TABLE rxegap_ds AS
 	SELECT s.drug_concept_id,
@@ -626,6 +870,42 @@ BEGIN
 		LEFT JOIN rxegap_res r ON r.attr_id = ds.ingredient_concept_id
 		) s;
 	CREATE INDEX idx_rxegap_ds ON rxegap_ds (drug_concept_id);
+	ANALYZE rxegap_ds; -- fresh table: without statistics the self-join below gets a bad plan
+	INSERT INTO rxe_gap2_run_log VALUES (runTs, clock_timestamp(), 'step 4: rxegap_ds built');
+
+	-- Quant / Box / Marketed Product have a total amount per quantity (e.g. 10.1 MG per 1.5 ML), so their concentration is derived and rounded
+	-- (10.1 / 1.5 = 6.73), while the Clinical / Branded Drug they are a form of carries the labelled strength (6.7 MG/ML).
+	-- The closure would then build Comp / Drug nodes with 6.73, miss the existing 6.7 Comp / Drug and create a near duplicate.
+	-- Where the valid parent Drug has the same ingredient and units and the strength differs by at most 2% (rounding), the parent's strength token is used.
+	DROP TABLE IF EXISTS rxegap_ds_ovr;
+	CREATE UNLOGGED TABLE rxegap_ds_ovr AS
+	SELECT DISTINCT ON (x.drug_concept_id, x.ing_id) x.drug_concept_id, x.ing_id, p.tok,
+		SUBSTRING(p.tok FROM '^n([0-9.]+):')::NUMERIC AS conc
+	FROM rxegap_ds x
+	JOIN rxegap_cr r ON r.concept_id_1 = x.drug_concept_id
+		AND r.relationship_id IN ('Marketed form of', 'Quantified form of')
+		AND r.invalid_reason IS NULL
+	JOIN rxegap_concept pc ON pc.concept_id = r.concept_id_2
+		AND pc.invalid_reason IS NULL
+		AND pc.standard_concept = 'S'
+		AND pc.concept_class_id IN ('Clinical Drug', 'Branded Drug', 'Clinical Drug Box', 'Branded Drug Box') -- a Quant Box links to the Box only
+	JOIN rxegap_ds p ON p.drug_concept_id = pc.concept_id
+		AND p.ing_id = x.ing_id
+		AND p.qtok = ''
+	WHERE x.qtok <> ''
+		AND x.tok LIKE 'n%'
+		AND p.tok LIKE 'n%'
+		AND p.tok <> x.tok
+		AND SUBSTRING(x.tok FROM ':.*$') = SUBSTRING(p.tok FROM ':.*$')
+		AND ABS(SUBSTRING(x.tok FROM '^n([0-9.]+):')::NUMERIC - SUBSTRING(p.tok FROM '^n([0-9.]+):')::NUMERIC) <= 0.02 * SUBSTRING(p.tok FROM '^n([0-9.]+):')::NUMERIC
+	ORDER BY x.drug_concept_id, x.ing_id, p.drug_concept_id;
+	UPDATE rxegap_ds x
+	SET tok = o.tok
+	FROM rxegap_ds_ovr o
+	WHERE o.drug_concept_id = x.drug_concept_id
+		AND o.ing_id = x.ing_id;
+	RAISE NOTICE '% strength tokens aligned with the parent Drug: %', clock_timestamp(), (SELECT COUNT(*) FROM rxegap_ds_ovr);
+	INSERT INTO rxe_gap2_run_log VALUES (runTs, clock_timestamp(), 'step 4: strength tokens aligned');
 
 	-- orphan Branded Drug Forms without drug_strength rows: ingredients of their valid child Branded Drugs (only when all children agree)
 	-- (built apart and analyzed, a join of the big concept_relationship with fresh tables inside rxegap_attr gets a bad plan)
@@ -748,6 +1028,7 @@ BEGIN
 	*****************************************/
 	PERFORM set_config('application_name', 'RxEFillHierarchyGaps step 5', FALSE);
 	RAISE NOTICE '% step 5', clock_timestamp();
+	INSERT INTO rxe_gap2_run_log VALUES (runTs, clock_timestamp(), 'step 5');
 	DROP TABLE IF EXISTS rxegap_node;
 	CREATE UNLOGGED TABLE rxegap_node (
 		key TEXT PRIMARY KEY,
@@ -955,6 +1236,7 @@ BEGIN
 	*****************************************/
 	PERFORM set_config('application_name', 'RxEFillHierarchyGaps step 6', FALSE);
 	RAISE NOTICE '% step 6', clock_timestamp();
+	INSERT INTO rxe_gap2_run_log VALUES (runTs, clock_timestamp(), 'step 6');
 	-- exact name first: a valid concept of the same class with the same (normalized) name as the node wins over a signature match.
 	-- The signature ignores ingredients that are not in drug_strength (herbs / extracts etc.), so e.g. the Form 'Artemisia absinthium extract / Ascorbic Acid Oral Capsule'
 	-- has the same signature as 'ascorbic acid Oral Capsule' and must not be taken for it
@@ -1019,9 +1301,9 @@ BEGIN
 	--   Ingredient = ingredient; Comp = ingredient + dose [+ brand]; Form = ingredient + form [+ brand];
 	--   Drug = ingredient + dose + form [+ brand]; Quant = volume + Drug; Box = Drug + 'Box of N'; Quant Box = Quant + 'Box of N'.
 	--   Brand '[...]' only in Branded classes; 'Box of N' only in Box classes; leading volume only in Quant classes.
-	-- A violating name is dropped (the orphan goes to MANUAL_NAME_NOT_DERIVED) and listed in rxe_gap_name_issue.
-	DROP TABLE IF EXISTS rxe_gap_name_issue;
-	CREATE TABLE rxe_gap_name_issue AS
+	-- A violating name is dropped (the orphan goes to MANUAL_NAME_NOT_DERIVED) and listed in rxe_gap2_name_issue.
+	DROP TABLE IF EXISTS rxe_gap2_name_issue;
+	CREATE TABLE rxe_gap2_name_issue AS
 	SELECT n.key AS node_key, n.concept_class_id, n.name AS concept_name, n.src_concept_id, v.reason
 	FROM rxegap_node n
 	CROSS JOIN LATERAL (
@@ -1068,7 +1350,7 @@ BEGIN
 	UPDATE rxegap_node n
 	SET name = NULL,
 		src_concept_id = NULL
-	FROM rxe_gap_name_issue i
+	FROM rxe_gap2_name_issue i
 	WHERE i.node_key = n.key;
 
 	-- duplicate guard by name (same rule as RxECleanUP)
@@ -1104,10 +1386,71 @@ BEGIN
 		AND k.key <> n.key;
 
 	/*****************************************
+	* 6b. [variant 2] The edges of the orphans that were linked from their descendants (step 2c) point to the chosen candidate
+	*     instead of a parent derived from the name; the candidate is a healthy existing concept, the closure stops there
+	*****************************************/
+	INSERT INTO rxegap_node (key, concept_class_id, concept_id, name)
+	SELECT DISTINCT 'EX|' || l.candidate_id, c.concept_class_id, c.concept_id, c.concept_name
+	FROM rxe_gap2_desc_link l
+	JOIN rxegap_concept c ON c.concept_id = l.candidate_id
+	WHERE l.status = 'LINK'
+	ON CONFLICT (key) DO NOTHING;
+
+	UPDATE rxegap_edge e
+	SET parent_key = 'EX|' || x.candidate_id
+	FROM (
+		SELECT DISTINCT s.key AS child_key, l.candidate_id, l.missing_parent_class
+		FROM rxe_gap2_desc_link l
+		JOIN rxegap_seed s ON s.orphan_id = l.orphan_concept_id
+		WHERE l.status = 'LINK'
+		) x
+	JOIN rxegap_node pn ON pn.concept_class_id = x.missing_parent_class
+	WHERE e.child_key = x.child_key
+		AND e.parent_key = pn.key
+		AND pn.key <> 'EX|' || x.candidate_id;
+
+	-- [variant 2] orphans that already have a valid, healthy parent of the required class (e.g. a manual link): the edge points to it
+	-- instead of a parent derived from the name, which would be created as a new concept or give a second parent of the same class
+	INSERT INTO rxegap_node (key, concept_class_id, concept_id, name)
+	SELECT DISTINCT 'EX|' || h.parent_id, p.concept_class_id, p.concept_id, p.concept_name
+	FROM rxegap_orphan o
+	JOIN rxegap_req_parent rp ON rp.child_class = o.concept_class_id
+	JOIN rxegap_hedge h ON h.child_id = o.concept_id AND h.parent_class = rp.parent_class
+	JOIN rxegap_concept p ON p.concept_id = h.parent_id
+	WHERE NOT EXISTS (SELECT 1 FROM rxegap_orphan o2 WHERE o2.concept_id = p.concept_id)
+		AND NOT EXISTS (SELECT 1 FROM rxegap_broken b WHERE b.concept_id = p.concept_id)
+		AND EXISTS (
+			SELECT 1
+			FROM concept_ancestor ca
+			JOIN rxegap_concept i ON i.concept_id = ca.ancestor_concept_id
+				AND i.concept_class_id = 'Ingredient'
+				AND i.invalid_reason IS NULL
+			WHERE ca.descendant_concept_id = p.concept_id
+			)
+	ON CONFLICT (key) DO NOTHING;
+
+	UPDATE rxegap_edge e
+	SET parent_key = 'EX|' || x.parent_id
+	FROM (
+		SELECT s.key AS child_key, rp.parent_class, MIN(h.parent_id) AS parent_id
+		FROM rxegap_orphan o
+		JOIN rxegap_seed s ON s.orphan_id = o.concept_id
+		JOIN rxegap_req_parent rp ON rp.child_class = o.concept_class_id
+		JOIN rxegap_hedge h ON h.child_id = o.concept_id AND h.parent_class = rp.parent_class
+		JOIN rxegap_node ex ON ex.key = 'EX|' || h.parent_id
+		GROUP BY s.key, rp.parent_class
+		) x
+	JOIN rxegap_node pn ON pn.concept_class_id = x.parent_class
+	WHERE e.child_key = x.child_key
+		AND e.parent_key = pn.key
+		AND pn.key <> 'EX|' || x.parent_id;
+
+	/*****************************************
 	* 7. Which orphans are repairable
 	*****************************************/
 	PERFORM set_config('application_name', 'RxEFillHierarchyGaps step 7', FALSE);
 	RAISE NOTICE '% step 7', clock_timestamp();
+	INSERT INTO rxe_gap2_run_log VALUES (runTs, clock_timestamp(), 'step 7');
 	-- nodes that are existing healthy concepts (not orphans, already below a valid Ingredient): the closure stops there,
 	-- everything above them is already in place and must neither be created nor linked
 	DROP TABLE IF EXISTS rxegap_healthy;
@@ -1181,8 +1524,8 @@ BEGIN
 	JOIN rxegap_rl rl ON rl.parent_class = pn.concept_class_id
 		AND rl.child_class = cn.concept_class_id;
 
-	DROP TABLE IF EXISTS rxe_gap_plan;
-	CREATE TABLE rxe_gap_plan AS
+	DROP TABLE IF EXISTS rxe_gap2_plan;
+	CREATE TABLE rxe_gap2_plan AS
 	WITH info AS (
 		SELECT o.concept_id AS orphan_concept_id,
 			o.concept_code AS orphan_concept_code,
@@ -1223,13 +1566,14 @@ BEGIN
 		END AS scenario,
 		i.nodes_to_create,
 		COALESCE(e.links_to_create, 0) AS links_to_create,
-		COALESCE(e.links_rxn_rxn, 0) AS links_rxn_rxn
+		COALESCE(e.links_rxn_rxn, 0) AS links_rxn_rxn,
+		(SELECT COUNT(*) FROM rxe_gap2_desc_link d WHERE d.orphan_concept_id = i.orphan_concept_id AND d.status = 'LINK') AS links_from_descendants
 	FROM info i
 	LEFT JOIN edges e ON e.orphan_id = i.orphan_concept_id;
 
 	-- review table: attribute links restored on the orphans themselves (from the names, step 2b)
-	DROP TABLE IF EXISTS rxe_gap_attr_link;
-	CREATE TABLE rxe_gap_attr_link AS
+	DROP TABLE IF EXISTS rxe_gap2_attr_link;
+	CREATE TABLE rxe_gap2_attr_link AS
 	SELECT i.orphan_id AS orphan_concept_id,
 		o.concept_name AS orphan_concept_name,
 		p.scenario,
@@ -1244,20 +1588,20 @@ BEGIN
 	JOIN rxegap_concept o ON o.concept_id = i.orphan_id
 	JOIN rxegap_concept ai ON ai.concept_id = i.attr_id
 	JOIN rxegap_concept ar ON ar.concept_id = i.resolved_id
-	JOIN rxe_gap_plan p ON p.orphan_concept_id = i.orphan_id;
+	JOIN rxe_gap2_plan p ON p.orphan_concept_id = i.orphan_id;
 
 	-- needed nodes: closure of the repairable orphans
 	DROP TABLE IF EXISTS rxegap_needed;
 	CREATE UNLOGGED TABLE rxegap_needed AS
 	SELECT DISTINCT m.key, MIN(m.orphan_id) AS rep_orphan_id
 	FROM rxegap_member m
-	JOIN rxe_gap_plan p ON p.orphan_concept_id = m.orphan_id
+	JOIN rxe_gap2_plan p ON p.orphan_concept_id = m.orphan_id
 		AND p.scenario IN ('CREATE_INGREDIENT', 'CREATE_NODES', 'REPAIR_LINK_ONLY')
 	GROUP BY m.key;
 
 	-- review table: concepts to be created
-	DROP TABLE IF EXISTS rxe_gap_new_concept;
-	CREATE TABLE rxe_gap_new_concept AS
+	DROP TABLE IF EXISTS rxe_gap2_new_concept;
+	CREATE TABLE rxe_gap2_new_concept AS
 	SELECT n.key AS node_key,
 		n.concept_class_id,
 		n.name AS concept_name,
@@ -1278,7 +1622,7 @@ BEGIN
 			);
 
 	IF pDryRun THEN
-		RAISE NOTICE 'Dry run: review rxe_gap_plan and rxe_gap_new_concept. Nothing was written to the stage tables.';
+		RAISE NOTICE 'Dry run: review rxe_gap2_plan and rxe_gap2_new_concept. Nothing was written to the stage tables.';
 		RETURN;
 	END IF;
 
@@ -1287,6 +1631,7 @@ BEGIN
 	*****************************************/
 	PERFORM set_config('application_name', 'RxEFillHierarchyGaps step 8', FALSE);
 	RAISE NOTICE '% step 8', clock_timestamp();
+	INSERT INTO rxe_gap2_run_log VALUES (runTs, clock_timestamp(), 'step 8');
 	IF NOT pAppend THEN
 	PERFORM vocabulary_pack.SetLatestUpdate(
 		pVocabularyName => 'RxNorm Extension',
@@ -1311,9 +1656,9 @@ BEGIN
 	CREATE UNLOGGED TABLE rxegap_code AS
 	SELECT ref, 'OMOP' || (iMaxOmop + ROW_NUMBER() OVER (ORDER BY ord, ref)) AS concept_code
 	FROM (
-		SELECT 'a' || na.attr_id AS ref, 0 AS ord FROM rxe_gap_new_concept na WHERE na.kind = 'attribute'
+		SELECT 'a' || na.attr_id AS ref, 0 AS ord FROM rxe_gap2_new_concept na WHERE na.kind = 'attribute'
 		UNION ALL
-		SELECT 'n' || nc.node_key, 1 FROM rxe_gap_new_concept nc WHERE nc.kind = 'node'
+		SELECT 'n' || nc.node_key, 1 FROM rxe_gap2_new_concept nc WHERE nc.kind = 'node'
 		) s;
 	CREATE UNIQUE INDEX idx_rxegap_code ON rxegap_code (ref);
 
@@ -1339,7 +1684,7 @@ BEGIN
 		CURRENT_DATE,
 		cEND,
 		NULL
-	FROM rxe_gap_new_concept nc
+	FROM rxe_gap2_new_concept nc
 	JOIN rxegap_code cd ON cd.ref = CASE nc.kind WHEN 'attribute' THEN 'a' || nc.attr_id ELSE 'n' || nc.node_key END
 	LEFT JOIN rxegap_std s ON s.concept_class_id = nc.concept_class_id;
 
@@ -1362,7 +1707,7 @@ BEGIN
 		AND c.concept_id NOT IN (SELECT attr_id FROM rxegap_new_attr) -- virtual attributes are replicated, not referenced
 	UNION ALL
 	SELECT 'i' || na.attr_id, cs.concept_code, cs.vocabulary_id, cs.concept_class_id
-	FROM rxe_gap_new_concept na
+	FROM rxe_gap2_new_concept na
 	JOIN rxegap_code cd ON cd.ref = 'a' || na.attr_id
 	JOIN concept_stage cs ON cs.concept_code = cd.concept_code
 	WHERE na.kind = 'attribute';
@@ -1402,7 +1747,7 @@ BEGIN
 	-- attribute links of the NEW concepts: dose form, brand name, supplier (+ reverse)
 	INSERT INTO concept_relationship_stage (concept_code_1, concept_code_2, vocabulary_id_1, vocabulary_id_2, relationship_id, valid_start_date, valid_end_date, invalid_reason)
 	SELECT DISTINCT dr.concept_code, att.concept_code, dr.vocabulary_id, att.vocabulary_id, v.rel, CURRENT_DATE, cEND, NULL
-	FROM rxe_gap_new_concept nc
+	FROM rxe_gap2_new_concept nc
 	JOIN rxegap_node n ON n.key = nc.node_key
 	JOIN rxegap_ref dr ON dr.ref = 'n' || n.key
 	CROSS JOIN LATERAL (
@@ -1413,7 +1758,7 @@ BEGIN
 		AND v.attr_id <> 0
 	UNION ALL
 	SELECT DISTINCT att.concept_code, dr.concept_code, att.vocabulary_id, dr.vocabulary_id, r.reverse_relationship_id, CURRENT_DATE, cEND, NULL
-	FROM rxe_gap_new_concept nc
+	FROM rxe_gap2_new_concept nc
 	JOIN rxegap_node n ON n.key = nc.node_key
 	JOIN rxegap_ref dr ON dr.ref = 'n' || n.key
 	CROSS JOIN LATERAL (
@@ -1425,11 +1770,31 @@ BEGIN
 		AND v.attr_id <> 0
 	ON CONFLICT DO NOTHING;
 
+	-- [variant 2] links from the descendants (step 2c): candidate <-> orphan, both directions, for the repairable orphans
+	INSERT INTO concept_relationship_stage (concept_code_1, concept_code_2, vocabulary_id_1, vocabulary_id_2, relationship_id, valid_start_date, valid_end_date, invalid_reason)
+	SELECT DISTINCT a.concept_code, b.concept_code, a.vocabulary_id, b.vocabulary_id, l.relationship_id, CURRENT_DATE, cEND, NULL
+	FROM rxe_gap2_desc_link l
+	JOIN rxe_gap2_plan p ON p.orphan_concept_id = l.orphan_concept_id AND p.scenario IN ('CREATE_INGREDIENT', 'CREATE_NODES', 'REPAIR_LINK_ONLY', 'ANCESTOR_REBUILD_ONLY')
+	JOIN rxegap_concept a ON a.concept_id = l.candidate_id
+	JOIN rxegap_concept b ON b.concept_id = l.orphan_concept_id
+	WHERE l.status = 'LINK'
+		AND (a.vocabulary_id, b.vocabulary_id) <> ('RxNorm', 'RxNorm')
+	UNION
+	SELECT DISTINCT b.concept_code, a.concept_code, b.vocabulary_id, a.vocabulary_id, rr.reverse_relationship_id, CURRENT_DATE, cEND, NULL
+	FROM rxe_gap2_desc_link l
+	JOIN rxe_gap2_plan p ON p.orphan_concept_id = l.orphan_concept_id AND p.scenario IN ('CREATE_INGREDIENT', 'CREATE_NODES', 'REPAIR_LINK_ONLY', 'ANCESTOR_REBUILD_ONLY')
+	JOIN rxegap_concept a ON a.concept_id = l.candidate_id
+	JOIN rxegap_concept b ON b.concept_id = l.orphan_concept_id
+	JOIN relationship rr ON rr.relationship_id = l.relationship_id
+	WHERE l.status = 'LINK'
+		AND (a.vocabulary_id, b.vocabulary_id) <> ('RxNorm', 'RxNorm')
+	ON CONFLICT DO NOTHING;
+
 	-- attribute links restored on the orphans (dose form, brand name, supplier; + reverse), never RxNorm-RxNorm
 	INSERT INTO concept_relationship_stage (concept_code_1, concept_code_2, vocabulary_id_1, vocabulary_id_2, relationship_id, valid_start_date, valid_end_date, invalid_reason)
 	SELECT DISTINCT o.concept_code, att.concept_code, o.vocabulary_id, att.vocabulary_id, i.rel, CURRENT_DATE, cEND, NULL
 	FROM rxegap_infer i
-	JOIN rxe_gap_plan p ON p.orphan_concept_id = i.orphan_id
+	JOIN rxe_gap2_plan p ON p.orphan_concept_id = i.orphan_id
 		AND p.scenario IN ('CREATE_INGREDIENT', 'CREATE_NODES', 'REPAIR_LINK_ONLY', 'ANCESTOR_REBUILD_ONLY')
 	JOIN rxegap_concept o ON o.concept_id = i.orphan_id
 	JOIN rxegap_ref att ON att.ref = 'i' || i.resolved_id
@@ -1437,7 +1802,7 @@ BEGIN
 	UNION
 	SELECT DISTINCT att.concept_code, o.concept_code, att.vocabulary_id, o.vocabulary_id, r.reverse_relationship_id, CURRENT_DATE, cEND, NULL
 	FROM rxegap_infer i
-	JOIN rxe_gap_plan p ON p.orphan_concept_id = i.orphan_id
+	JOIN rxe_gap2_plan p ON p.orphan_concept_id = i.orphan_id
 		AND p.scenario IN ('CREATE_INGREDIENT', 'CREATE_NODES', 'REPAIR_LINK_ONLY', 'ANCESTOR_REBUILD_ONLY')
 	JOIN rxegap_concept o ON o.concept_id = i.orphan_id
 	JOIN rxegap_ref att ON att.ref = 'i' || i.resolved_id
@@ -1456,6 +1821,8 @@ BEGIN
 		ds.amount_value,
 		ds.amount_unit_concept_id,
 		CASE
+			WHEN n.q = '' AND ovr.conc IS NOT NULL -- strength of the parent Drug (see rxegap_ds_ovr), not the rounded total / quantity
+				THEN ovr.conc
 			WHEN n.q = '' AND ds.denominator_value IS NOT NULL AND ds.numerator_unit_concept_id NOT IN (8554, 9325, 9324) AND ds.numerator_value > 0
 				THEN ROUND(ds.numerator_value / ds.denominator_value, GREATEST(0, 2 - FLOOR(LOG(ds.numerator_value / ds.denominator_value))::INT))
 			ELSE ds.numerator_value
@@ -1466,11 +1833,13 @@ BEGIN
 		CURRENT_DATE,
 		cEND,
 		NULL
-	FROM rxe_gap_new_concept nc
+	FROM rxe_gap2_new_concept nc
 	JOIN rxegap_node n ON n.key = nc.node_key
 	JOIN rxegap_ref dr ON dr.ref = 'n' || n.key
 	JOIN rxegap_ds_raw ds ON ds.drug_concept_id = nc.representative_orphan_id
 	JOIN rxegap_ref ing ON ing.ref = 'i' || COALESCE((SELECT resolved_id FROM rxegap_res WHERE attr_id = ds.ingredient_concept_id), ds.ingredient_concept_id)
+	LEFT JOIN rxegap_ds_ovr ovr ON ovr.drug_concept_id = ds.drug_concept_id
+		AND ovr.ing_id = COALESCE((SELECT resolved_id FROM rxegap_res WHERE attr_id = ds.ingredient_concept_id), ds.ingredient_concept_id)
 	WHERE nc.kind = 'node'
 		AND n.concept_class_id NOT IN ('Ingredient', 'Clinical Drug Form', 'Branded Drug Form') -- built by pConceptAncestor
 		AND COALESCE((SELECT resolved_id FROM rxegap_res WHERE attr_id = ds.ingredient_concept_id), ds.ingredient_concept_id) = ANY (n.ing_ids);
@@ -1485,8 +1854,9 @@ BEGIN
 	PERFORM vocabulary_pack.DeprecateWrongMAPSTO();
 
 	-- clean up
+	DROP TABLE rxegap_ds_ovr;
 	DROP TABLE rxegap_infer, rxegap_attrdict, rxegap_orphan, rxegap_rl, rxegap_ds_raw, rxegap_attr_ids, rxegap_res, rxegap_new_attr, rxegap_ds, rxegap_form_orphan, rxegap_form_child, rxegap_form_ing, rxegap_excl_ing, rxegap_attr,
 		rxegap_attrname, rxegap_node, rxegap_edge, rxegap_cand, rxegap_seed, rxegap_uname, rxegap_member, rxegap_healthy, rxegap_edge_x,
-		rxegap_needed, rxegap_code, rxegap_std, rxegap_ref, rxegap_concept, rxegap_cr;
+		rxegap_needed, rxegap_code, rxegap_std, rxegap_ref, rxegap_concept, rxegap_cr, rxegap_req_parent, rxegap_hedge, rxegap_missing, rxegap_desc, rxegap_up;
 END;
 $BODY$;

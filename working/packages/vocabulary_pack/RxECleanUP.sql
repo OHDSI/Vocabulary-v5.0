@@ -320,6 +320,12 @@ BEGIN
 		PERFORM vocabulary_pack.RxEFillHierarchyGaps(pDryRun => FALSE, pAppend => TRUE);
 	END $_$;
 
+	--9.2. Replace Precise Ingredients with base Ingredients in the RxE drug_strength and ingredient links (OHDSI/Vocabulary-v5.0#1311)
+	DO $_$
+	BEGIN
+		PERFORM vocabulary_pack.RxE_drug_strength_update();
+	END $_$;
+
 	--10. Fill concept_synonym_stage
 	INSERT INTO concept_synonym_stage
 	SELECT cs.concept_id,

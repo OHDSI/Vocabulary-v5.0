@@ -31,6 +31,9 @@ SELECT * FROM sources.load_ciel_all(
   );
 ```
 
+Replace the token, then execute script. NULL = HEAD; 'latest' = latest released source, resolved once per load.
+An explicit release, e.g. 'v2025-10-19', pins the snapshot. p_clear = true replaces source data; false performs upserts and retains rows absent from the incoming snapshot. Failures roll back the complete load.
+
 ### Environment prerequisites
 
 - A development vocabulary schema (e.g. `devv5`) with:

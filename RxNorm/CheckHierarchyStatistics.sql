@@ -1,4 +1,4 @@
-CREATE OR REPLACE FUNCTION vocabulary_pack.CheckHierarchyStatistics (
+CREATE OR REPLACE FUNCTION dev_rxnorm.CheckHierarchyStatistics (
 	pBaseSchema TEXT DEFAULT 'devv5',
 	pDevSchema TEXT DEFAULT NULL
 )
@@ -16,8 +16,8 @@ $BODY$
 Compares the drug hierarchy statistics after vocabulary_pack.pConceptAncestor in the development schema with the base schema (devv5).
 Nothing is modified (only temporary tables are created and dropped). Run it AFTER GenericUpdate + pConceptAncestor of the development schema:
 
-    SELECT * FROM vocabulary_pack.CheckHierarchyStatistics();                    -- current schema vs devv5
-    SELECT * FROM vocabulary_pack.CheckHierarchyStatistics('devv5', 'dev_xyz');  -- explicit schemas
+    SELECT * FROM dev_rxnorm.CheckHierarchyStatistics();                    -- current schema vs devv5
+    SELECT * FROM dev_rxnorm.CheckHierarchyStatistics('devv5', 'dev_xyz');  -- explicit schemas
 
 Result columns: check_name, devv5 (value in the base schema), dev (value in the development schema), diff (dev - devv5).
 

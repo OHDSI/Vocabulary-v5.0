@@ -18,16 +18,16 @@ RXNSAT.RRF
 6. Run in devv5 (with fresh vocabulary date and version): SELECT sources.load_input_tables('RxNorm',TO_DATE('20180507','YYYYMMDD'),'RxNorm Full 20180507');
 
 7. Run fast_recreate:
-```sql
-SELECT devv5.FastRecreateSchema(main_schema_name=>'devv5', include_concept_ancestor=> true, include_deprecated_rels=> true, include_synonyms=> true);
+    ```sql
+    SELECT devv5.FastRecreateSchema(main_schema_name=>'devv5', include_concept_ancestor=> true, include_deprecated_rels=> true, include_synonyms=> true);
    ```
 8. Run load_stage.sql (includes GenericUpdate both for RxNorm and RxNorm Extension)
 
 9. NOTE: When RxNorm is run in dev_rxnorm schema, rxn_info_sheet table is created.
 Review the results of QA using the query:
 ```sql
-SELECT *
-FROM rxn_info_sheet;
+    SELECT *
+    FROM rxn_info_sheet;
 ```
 10. Run basic tables check (should retrieve NULL):
 ```sql
@@ -52,4 +52,15 @@ FROM rxn_info_sheet;
     SELECT DISTINCT * FROM qa_tests.get_newly_concepts_standard_concept_status();
     SELECT DISTINCT * FROM qa_tests.get_changes_concept_mapping();
     ```
-15. If no problems, enjoy!
+15. Run pConceptAncestor:
+    ```sql
+    DO $_$
+	BEGIN
+		PERFORM vocabulary_pack.pConceptAncestor(is_small=>TRUE);
+	END $_$
+    ```
+16. Explore statistics after ancestor:
+    ```sql
+    SELECT * FROM dev_rxnorm.CheckHierarchyStatistics();
+    ```
+17. If no problems, enjoy!

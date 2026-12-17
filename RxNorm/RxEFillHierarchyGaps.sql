@@ -1,4 +1,4 @@
-CREATE OR REPLACE FUNCTION vocabulary_pack.RxEFillHierarchyGaps (
+CREATE OR REPLACE FUNCTION dev_rxnorm.RxEFillHierarchyGaps (
 	pDryRun BOOLEAN DEFAULT TRUE,
 	pAppend BOOLEAN DEFAULT FALSE
 )

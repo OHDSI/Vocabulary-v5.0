@@ -317,13 +317,13 @@ BEGIN
 	--9.1. Restore the drug hierarchy for orphans (all manual changes are already in the stage); appends to the stage
 	DO $_$
 	BEGIN
-		PERFORM vocabulary_pack.RxEFillHierarchyGaps(pDryRun => FALSE, pAppend => TRUE);
+		PERFORM dev_rxnorm.RxEFillHierarchyGaps(pDryRun => FALSE, pAppend => TRUE);
 	END $_$;
 
 	--9.2. Replace Precise Ingredients with base Ingredients in the RxE drug_strength and ingredient links (OHDSI/Vocabulary-v5.0#1311)
 	DO $_$
 	BEGIN
-		PERFORM vocabulary_pack.RxE_drug_strength_update();
+		PERFORM dev_rxnorm.RxE_drug_strength_update();
 	END $_$;
 
 	--10. Fill concept_synonym_stage

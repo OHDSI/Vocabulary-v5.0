@@ -1,4 +1,4 @@
-CREATE OR REPLACE FUNCTION vocabulary_pack.RxE_drug_strength_update (
+CREATE OR REPLACE FUNCTION dev_rxnorm.RxE_drug_strength_update (
 	pDryRun BOOLEAN DEFAULT FALSE
 )
 RETURNS void

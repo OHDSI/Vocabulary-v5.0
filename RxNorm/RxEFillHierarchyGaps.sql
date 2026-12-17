@@ -716,17 +716,17 @@ BEGIN
 	ORDER BY ch.id, ch.depth;
 	CREATE UNIQUE INDEX idx_rxegap_res ON rxegap_res (attr_id);
 
-	-- reviewed manual replacements of deprecated ingredients that have no 'Concept replaced by' (source name -> valid RxNorm Ingredient)
+	-- reviewed manual replacements of deprecated ingredients / suppliers that have no 'Concept replaced by' (source name -> valid RxNorm Ingredient / Supplier)
 	DELETE FROM rxegap_res
 	WHERE attr_id IN (SELECT c.concept_id FROM rxegap_concept c JOIN (VALUES ('efanesoctocog alfa'), ('insulin, pork'), ('landiolol hydrochloride'),
-			('l-arginine'), ('l-alanine'), ('l-cysteine'), ('dl-methionine'), ('l-glutamine'), ('glycopyrrolate'), ('doxorubicin liposome'), ('amphotericin b liposomal'), ('lacticaseibacillus rhamnosus gg'), ('colistimethate')) v (nm) ON LOWER(c.concept_name) = v.nm
-		WHERE c.vocabulary_id IN ('RxNorm', 'RxNorm Extension') AND ((c.concept_class_id = 'Ingredient' AND c.invalid_reason IS NOT NULL) OR c.concept_class_id = 'Precise Ingredient'));
+			('l-arginine'), ('l-alanine'), ('l-cysteine'), ('dl-methionine'), ('l-glutamine'), ('glycopyrrolate'), ('doxorubicin liposome'), ('amphotericin b liposomal'), ('lacticaseibacillus rhamnosus gg'), ('colistimethate'), ('special order')) v (nm) ON LOWER(c.concept_name) = v.nm
+		WHERE c.vocabulary_id IN ('RxNorm', 'RxNorm Extension') AND ((c.concept_class_id = 'Ingredient' AND c.invalid_reason IS NOT NULL) OR c.concept_class_id = 'Precise Ingredient' OR (c.concept_class_id = 'Supplier' AND c.invalid_reason IS NOT NULL)));
 	INSERT INTO rxegap_res (attr_id, resolved_id)
 	SELECT a.attr_id, v.target_id
 	FROM rxegap_attr_ids a
 	JOIN rxegap_concept c ON c.concept_id = a.attr_id
 		AND c.vocabulary_id IN ('RxNorm', 'RxNorm Extension')
-		AND ((c.concept_class_id = 'Ingredient' AND c.invalid_reason IS NOT NULL) OR c.concept_class_id = 'Precise Ingredient') -- a deprecated Ingredient or a Precise Ingredient (salt/form of the valid Ingredient)
+		AND ((c.concept_class_id = 'Ingredient' AND c.invalid_reason IS NOT NULL) OR c.concept_class_id = 'Precise Ingredient' OR (c.concept_class_id = 'Supplier' AND c.invalid_reason IS NOT NULL)) -- a deprecated Ingredient or a Precise Ingredient (salt/form of the valid Ingredient)
 	JOIN (VALUES
 		('efanesoctocog alfa', 1301841), -- antihemophilic factor (recombinant), Fc-VWF-XTEN fusion protein
 		('insulin, pork', 1586346), -- insulin, regular, pork
@@ -740,11 +740,12 @@ BEGIN
 		('doxorubicin liposome', 902725), -- Doxorubicin pegylated liposomal
 		('amphotericin b liposomal', 1717240), -- amphotericin B
 		('lacticaseibacillus rhamnosus gg', 19000811), -- Lacticaseibacillus rhamnosus
-		('colistimethate', 901845) -- colistin
+		('colistimethate', 901845), -- colistin
+		('special order', 35742083) -- Drug Tariff Special Order (a deprecated supplier without replacement; do not replicate it)
 		) v (nm, target_id) ON LOWER(c.concept_name) = v.nm
 	JOIN rxegap_concept t ON t.concept_id = v.target_id
 		AND t.invalid_reason IS NULL
-		AND t.concept_class_id = 'Ingredient';
+		AND t.concept_class_id = CASE c.concept_class_id WHEN 'Supplier' THEN 'Supplier' ELSE 'Ingredient' END;
 
 	-- attributes without valid replacement: candidate RxE replicas (deprecated RxNorm attributes are copied as they are)
 	DROP TABLE IF EXISTS rxegap_new_attr;
@@ -978,7 +979,8 @@ BEGIN
 		COALESCE(d.bs, 0) AS bs,
 		COALESCE((SELECT COALESCE(rs.resolved_id, r.concept_id_2) FROM rxegap_cr r JOIN rxegap_concept t ON t.concept_id = r.concept_id_2 AND t.concept_class_id = 'Dose Form' LEFT JOIN rxegap_res rs ON rs.attr_id = r.concept_id_2 WHERE r.concept_id_1 = c.concept_id AND r.relationship_id = cDF_REL AND r.invalid_reason IS NULL ORDER BY r.concept_id_2 LIMIT 1), 0) AS df,
 		COALESCE((SELECT COALESCE(rs.resolved_id, r.concept_id_2) FROM rxegap_cr r JOIN rxegap_concept t ON t.concept_id = r.concept_id_2 AND t.concept_class_id = 'Brand Name' LEFT JOIN rxegap_res rs ON rs.attr_id = r.concept_id_2 WHERE r.concept_id_1 = c.concept_id AND r.relationship_id = cBN_REL AND r.invalid_reason IS NULL ORDER BY r.concept_id_2 LIMIT 1), 0) AS bn,
-		COALESCE((SELECT COALESCE(rs.resolved_id, r.concept_id_2) FROM rxegap_cr r JOIN rxegap_concept t ON t.concept_id = r.concept_id_2 AND t.concept_class_id = 'Supplier' LEFT JOIN rxegap_res rs ON rs.attr_id = r.concept_id_2 WHERE r.concept_id_1 = c.concept_id AND r.relationship_id = cMF_REL AND r.invalid_reason IS NULL ORDER BY r.concept_id_2 LIMIT 1), 0) AS mf
+		-- the supplier belongs to Marketed Products only: a supplier link on any other class (stale data) must not turn the node into a Marketed Product
+		COALESCE((SELECT COALESCE(rs.resolved_id, r.concept_id_2) FROM rxegap_cr r JOIN rxegap_concept t ON t.concept_id = r.concept_id_2 AND t.concept_class_id = 'Supplier' LEFT JOIN rxegap_res rs ON rs.attr_id = r.concept_id_2 WHERE c.concept_class_id = 'Marketed Product' AND r.concept_id_1 = c.concept_id AND r.relationship_id = cMF_REL AND r.invalid_reason IS NULL ORDER BY r.concept_id_2 LIMIT 1), 0) AS mf
 	FROM rxegap_concept c
 	JOIN (
 		SELECT drug_concept_id,
@@ -1266,6 +1268,46 @@ BEGIN
 		FROM rxegap_attr a
 		WHERE a.invalid_reason IS NULL
 		GROUP BY 1
+		) m
+	WHERE m.key = n.key
+		AND n.concept_id IS NULL;
+
+	-- Clinical / Branded Drug Forms have no drug_strength rows, so the signature match above cannot see them and only the name could match.
+	-- A Form whose ingredient was replaced (e.g. deprecated 'insulin, pork' -> 'insulin, regular, pork') has a different name than the node and would be duplicated.
+	-- Match them by attributes: the same (resolved) ingredient set, dose form and brand name as the node.
+	DROP TABLE IF EXISTS rxegap_formattr;
+	CREATE UNLOGGED TABLE rxegap_formattr AS
+	SELECT f.concept_id,
+		f.concept_class_id,
+		f.vocabulary_id,
+		(SELECT ARRAY_AGG(DISTINCT COALESCE(rs.resolved_id, r.concept_id_2) ORDER BY COALESCE(rs.resolved_id, r.concept_id_2))
+			FROM rxegap_cr r
+			JOIN rxegap_concept t ON t.concept_id = r.concept_id_2 AND t.concept_class_id = 'Ingredient'
+			LEFT JOIN rxegap_res rs ON rs.attr_id = r.concept_id_2
+			WHERE r.concept_id_1 = f.concept_id AND r.relationship_id = 'RxNorm has ing' AND r.invalid_reason IS NULL) AS ing_ids,
+		COALESCE((SELECT COALESCE(rs.resolved_id, r.concept_id_2) FROM rxegap_cr r JOIN rxegap_concept t ON t.concept_id = r.concept_id_2 AND t.concept_class_id = 'Dose Form' LEFT JOIN rxegap_res rs ON rs.attr_id = r.concept_id_2 WHERE r.concept_id_1 = f.concept_id AND r.relationship_id = cDF_REL AND r.invalid_reason IS NULL ORDER BY r.concept_id_2 LIMIT 1), 0) AS df,
+		COALESCE((SELECT COALESCE(rs.resolved_id, r.concept_id_2) FROM rxegap_cr r JOIN rxegap_concept t ON t.concept_id = r.concept_id_2 AND t.concept_class_id = 'Brand Name' LEFT JOIN rxegap_res rs ON rs.attr_id = r.concept_id_2 WHERE r.concept_id_1 = f.concept_id AND r.relationship_id = cBN_REL AND r.invalid_reason IS NULL ORDER BY r.concept_id_2 LIMIT 1), 0) AS bn
+	FROM rxegap_concept f
+	WHERE f.vocabulary_id IN ('RxNorm', 'RxNorm Extension')
+		AND f.concept_class_id IN ('Clinical Drug Form', 'Branded Drug Form')
+		AND f.invalid_reason IS NULL;
+	DELETE FROM rxegap_formattr WHERE ing_ids IS NULL;
+	CREATE INDEX idx_rxegap_formattr ON rxegap_formattr (concept_class_id, df, bn);
+	ANALYZE rxegap_formattr;
+
+	UPDATE rxegap_node n
+	SET concept_id = m.concept_id
+	FROM (
+		SELECT nn.key,
+			(ARRAY_AGG(fa.concept_id ORDER BY (fa.vocabulary_id = 'RxNorm') DESC, fa.concept_id))[1] AS concept_id
+		FROM rxegap_node nn
+		JOIN rxegap_formattr fa ON fa.concept_class_id = nn.concept_class_id
+			AND fa.df = nn.df
+			AND fa.bn = nn.bn
+			AND fa.ing_ids = nn.ing_ids
+		WHERE nn.concept_id IS NULL
+			AND nn.concept_class_id IN ('Clinical Drug Form', 'Branded Drug Form')
+		GROUP BY nn.key
 		) m
 	WHERE m.key = n.key
 		AND n.concept_id IS NULL;
@@ -1671,6 +1713,17 @@ BEGIN
 	WHERE vocabulary_id = 'RxNorm'
 		AND invalid_reason IS NULL
 		AND domain_id = 'Drug'
+	GROUP BY concept_class_id;
+
+	-- classes that RxNorm does not have (e.g. Marketed Product): the convention of the valid RxNorm Extension concepts of the class
+	INSERT INTO rxegap_std
+	SELECT concept_class_id,
+		NULLIF(MODE() WITHIN GROUP (ORDER BY COALESCE(standard_concept, '-')), '-')
+	FROM rxegap_concept
+	WHERE vocabulary_id = 'RxNorm Extension'
+		AND invalid_reason IS NULL
+		AND domain_id = 'Drug'
+		AND concept_class_id NOT IN (SELECT concept_class_id FROM rxegap_std)
 	GROUP BY concept_class_id;
 
 	INSERT INTO concept_stage (concept_id, concept_name, domain_id, vocabulary_id, concept_class_id, standard_concept, concept_code, valid_start_date, valid_end_date, invalid_reason)

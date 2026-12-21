@@ -13,7 +13,8 @@
 * See the License for the specific language governing permissions and
 * limitations under the License.
 *
-* Authors: Dmitry Dymshyts, Timur Vakhitov, Robert Miller
+* Authors: Jeremy Warner, Peter Yang ;Dmitry Dymshyts, Timur Vakhitov; Robert Miller, Aliaksei Katyshou; Vlad Korsik, Anton Tatur, Masha Khitrun
+* OHDSI Oncology WG  incl. Asieh Golozar, Christian Reich
 * Date: 2025
 **************************************************************************/
 
@@ -50,16 +51,23 @@ SELECT NULL AS concept_id,
 				'Brand Name',
 				'Component Class',
 				'Route',
-				'Regimen Class'
+				'Regimen Class',
+				'Salt Form' -- salt/ester forms of components -- added as new concept class in Dec-2026 (discussed at Oncology WG)
 				)
 			THEN 'Drug'
 		WHEN h.concept_class_id = 'Condition'
 			THEN 'Condition'
 		WHEN h.concept_class_id IN (
 				'Regimen',
-				'Modality'
+				'Modality',
+				'Synthetic Regimen' -- added as new concept class in Dec-2026 (discussed at Oncology WG)
 				)
 			THEN 'Regimen' --https://github.com/OHDSI/OncologyWG/issues/69
+		WHEN h.concept_class_id IN (
+				'Intent', -- Curative / Preventive / ... -- added as new concept class in Dec-2026 (discussed at Oncology WG)
+				'Setting' -- line / induction / any line -- added as new concept class in Dec-2026 (discussed at Oncology WG)
+				)
+			THEN 'Observation'
 		ELSE 'Undefined'
 		END AS domain_id,
 	h.vocabulary_id,
@@ -70,8 +78,11 @@ SELECT NULL AS concept_id,
 				'Component Class'	-- Added 2024/01/10
 				)
 			THEN 'C'
-		WHEN concept_class_id = 'Modality'
-			THEN 'S' -- can be used as a generic Regimen when we don't know what exact Chemo or Hormonotherapy patient got
+		WHEN h.concept_class_id IN (
+				'Modality', -- can be used as a generic Regimen when we don't know what exact Chemo or Hormonotherapy patient got
+				'Synthetic Regimen'  -- defines as standard to make it visible for Regimen derivation tools
+				)
+			THEN 'S'
 		WHEN h.standard_concept = ''
 			THEN NULL
 		ELSE h.standard_concept
@@ -93,7 +104,12 @@ WHERE h.concept_class_id IN (
 		'Modality',
 		'Condition',
 		--added 4/28/2020
-		'Regimen Class'
+		'Regimen Class',
+		--added for new HemOnc dev_hemonc
+		'Synthetic Regimen', -- split from Regimen; names <=255, no truncate needed
+		'Salt Form',
+		'Setting',
+		'Intent'
 		)
 	AND h.concept_name IS NOT NULL;
 
@@ -127,6 +143,13 @@ SELECT DISTINCT r.concept_code_1,
 			THEN 'Has investig use'
 		WHEN r.relationship_id = 'Is historical in pediatric'
 			THEN 'Is hist in ped'
+		-- new  relationship_id  -- added as new relationship in Dec-2026 (discussed at Oncology WG)
+		WHEN r.relationship_id = 'Has allograft suppressor'
+			THEN 'Has allo suppressor'
+		WHEN r.relationship_id = 'Has alternate route formulation'
+			THEN 'Has alt route form'
+		WHEN r.relationship_id = 'Has restorative tx Rx'
+			THEN 'Has restorative Rx'
 		ELSE r.relationship_id
 		END AS relationship_id,
 	(
@@ -370,9 +393,13 @@ FROM (
 				THEN 'Has radiotherapy Rx'
 			WHEN 'Has pept-drug cjgt'
 				THEN 'Has pept-drg cjg Rx'
-
-		    WHEN 'Has growth factor'
+			WHEN 'Has growth factor'
 				THEN 'Has growth factor Rx'
+			-- after step 4 rename: source 'Has allograft suppressor' is already 'Has allo suppressor' in stage
+			WHEN 'Has allo suppressor'
+				THEN 'Has allo suppr Rx'
+			WHEN 'Has restorative tx'
+				THEN 'Has restorative Rx' -- shortened; same id as step 4 rename of source 'Has restorative tx Rx'
 			ELSE NULL
 			END AS relationship_id,
 		cs1.valid_start_date,
@@ -390,7 +417,7 @@ FROM (
 	JOIN concept_relationship_stage r2 ON r2.concept_code_1 = r.concept_code_2
 		AND r2.vocabulary_id_2 LIKE 'Rx%'
 		AND r2.relationship_id = 'Maps to'
-	WHERE cs1.concept_class_id = 'Regimen'
+	WHERE cs1.concept_class_id IN ('Regimen','Synthetic Regimen')
 		AND cs2.concept_class_id = 'Component'
 	) i -- in order not to write the relationship_id case in the last condition, I use subquery
 WHERE (
@@ -450,14 +477,14 @@ JOIN concept_relationship_stage rb ON rb.concept_code_1 = ra.concept_code_1
 WHERE ra.relationship_id = 'Maps to'
 	AND ra.invalid_reason IS NULL
 	AND (	-- prevent duplication inserts (comment above says no issue with it but... caused issue)
-			rb.concept_code_2, 
-			ra.concept_code_2, 
+			rb.concept_code_2,
+			ra.concept_code_2,
 			'Subsumes'
 		) NOT IN (
-		SELECT 
-			concept_code_1, 
+		SELECT
+			concept_code_1,
 			concept_code_2,
-			relationship_id 
+			relationship_id
 		FROM concept_relationship_stage
 		);
 

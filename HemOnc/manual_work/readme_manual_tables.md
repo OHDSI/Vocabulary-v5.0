@@ -7,7 +7,7 @@ https://docs.google.com/spreadsheets/d/17C887UjOZxPPJ0_H58AUU7mFuEq2wVD_EHQLpW2v
 ;
 
 2. To enable the maintenance or creation of new links between source elements and OMOP targets, the concept_relationship_manual table is required
-Extract the following csv file into the concept_relationship_manual table: https://docs.google.com/spreadsheets/d/1THz5xZAkmdqUSAGct9z8Jh6f00_FSt49J89p55rRhDo/edit#gid=0
+NB! The file is updated each time based on the set of unmapped codes that appeared in the release. Extract the following csv file into the hemonc_mapped table and then proceed with concept_relationship_manual table population: https://docs.google.com/spreadsheets/d/1THz5xZAkmdqUSAGct9z8Jh6f00_FSt49J89p55rRhDo/edit#gid=0
 ;
 
 The DDL for manual tables are stored here -  https://github.com/OHDSI/Vocabulary-v5.0/blob/master/working/DevV5_DDL.sql

@@ -9,13 +9,14 @@ CREATE TABLE dev_hemonc.hemonc_mapped
     vocabulary_id_1 varchar(50),
     vocabulary_id_2 varchar(50),
     relationship_id varchar(50),
+    relationship_id_predicate varchar(50),
     valid_start_date date,
     valid_end_date date,
-    invalid_reason varchar (10)
+    invalid_reason varchar (1)
 );
 
 --Adding constraints for unique records
-ALTER TABLE dev_hemonc.hemonc_mapped ADD CONSTRAINT idx_pk_mapped UNIQUE (source_code,target_concept_code,source_vocabulary_id,target_vocabulary_id,relationship_id);
+ALTER TABLE dev_hemonc.hemonc_mapped ADD CONSTRAINT idx_pk_mapped UNIQUE (concept_code_1,concept_code_2,vocabulary_id_1,vocabulary_id_2,relationship_id);
 
 --4.2.2. Truncate the hemonc_mapped table. Save the spreadsheet as the hemonc_mapped table and upload it into the working schema.
 TRUNCATE TABLE dev_hemonc.hemonc_mapped;

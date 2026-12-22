@@ -13,7 +13,8 @@
 * See the License for the specific language governing permissions and
 * limitations under the License.
 *
-* Authors: Dmitry Dymshyts, Timur Vakhitov, Robert Miller
+* Authors: Jeremy Warner, Peter Yang ;Dmitry Dymshyts, Timur Vakhitov; Robert Miller, Aliaksei Katyshou; Vlad Korsik, Anton Tatur, Masha Khitrun
+* OHDSI Oncology WG  incl. Asieh Golozar, Christian Reich
 * Date: 2025
 **************************************************************************/
 
@@ -50,16 +51,23 @@ SELECT NULL AS concept_id,
 				'Brand Name',
 				'Component Class',
 				'Route',
-				'Regimen Class'
+				'Regimen Class',
+				'Salt Form' -- salt/ester forms of components -- added as new concept class in Dec-2026 (discussed at Oncology WG)
 				)
 			THEN 'Drug'
 		WHEN h.concept_class_id = 'Condition'
 			THEN 'Condition'
 		WHEN h.concept_class_id IN (
 				'Regimen',
-				'Modality'
+				'Modality',
+				'Synthetic Regimen' -- added as new concept class in Dec-2026 (discussed at Oncology WG)
 				)
 			THEN 'Regimen' --https://github.com/OHDSI/OncologyWG/issues/69
+		WHEN h.concept_class_id IN (
+				'Intent', -- Curative / Preventive / ... -- added as new concept class in Dec-2026 (discussed at Oncology WG)
+				'Setting' -- line / induction / any line -- added as new concept class in Dec-2026 (discussed at Oncology WG)
+				)
+			THEN 'Observation'
 		ELSE 'Undefined'
 		END AS domain_id,
 	h.vocabulary_id,
@@ -70,8 +78,11 @@ SELECT NULL AS concept_id,
 				'Component Class'	-- Added 2024/01/10
 				)
 			THEN 'C'
-		WHEN concept_class_id = 'Modality'
-			THEN 'S' -- can be used as a generic Regimen when we don't know what exact Chemo or Hormonotherapy patient got
+		WHEN h.concept_class_id IN (
+				'Modality', -- can be used as a generic Regimen when we don't know what exact Chemo or Hormonotherapy patient got
+				'Synthetic Regimen'  -- defines as standard to make it visible for Regimen derivation tools
+				)
+			THEN 'S'
 		WHEN h.standard_concept = ''
 			THEN NULL
 		ELSE h.standard_concept
@@ -93,7 +104,12 @@ WHERE h.concept_class_id IN (
 		'Modality',
 		'Condition',
 		--added 4/28/2020
-		'Regimen Class'
+		'Regimen Class',
+		--added for new HemOnc dev_hemonc
+		'Synthetic Regimen', -- split from Regimen; names <=255, no truncate needed
+		'Salt Form',
+		'Setting',
+		'Intent'
 		)
 	AND h.concept_name IS NOT NULL;
 
@@ -127,6 +143,13 @@ SELECT DISTINCT r.concept_code_1,
 			THEN 'Has investig use'
 		WHEN r.relationship_id = 'Is historical in pediatric'
 			THEN 'Is hist in ped'
+		-- new  relationship_id  -- added as new relationship in Dec-2026 (discussed at Oncology WG)
+		WHEN r.relationship_id = 'Has allograft suppressor'
+			THEN 'Has allo suppressor'
+		WHEN r.relationship_id = 'Has alternate route formulation'
+			THEN 'Has alt route form'
+		WHEN r.relationship_id = 'Has restorative tx Rx'
+			THEN 'Has restorative Rx'
 		ELSE r.relationship_id
 		END AS relationship_id,
 	(
@@ -370,9 +393,13 @@ FROM (
 				THEN 'Has radiotherapy Rx'
 			WHEN 'Has pept-drug cjgt'
 				THEN 'Has pept-drg cjg Rx'
-
-		    WHEN 'Has growth factor'
+			WHEN 'Has growth factor'
 				THEN 'Has growth factor Rx'
+			-- after step 4 rename: source 'Has allograft suppressor' is already 'Has allo suppressor' in stage
+			WHEN 'Has allo suppressor'
+				THEN 'Has allo suppr Rx'
+			WHEN 'Has restorative tx'
+				THEN 'Has restorative Rx' -- shortened; same id as step 4 rename of source 'Has restorative tx Rx'
 			ELSE NULL
 			END AS relationship_id,
 		cs1.valid_start_date,
@@ -390,7 +417,7 @@ FROM (
 	JOIN concept_relationship_stage r2 ON r2.concept_code_1 = r.concept_code_2
 		AND r2.vocabulary_id_2 LIKE 'Rx%'
 		AND r2.relationship_id = 'Maps to'
-	WHERE cs1.concept_class_id = 'Regimen'
+	WHERE cs1.concept_class_id IN ('Regimen','Synthetic Regimen')
 		AND cs2.concept_class_id = 'Component'
 	) i -- in order not to write the relationship_id case in the last condition, I use subquery
 WHERE (
@@ -450,14 +477,14 @@ JOIN concept_relationship_stage rb ON rb.concept_code_1 = ra.concept_code_1
 WHERE ra.relationship_id = 'Maps to'
 	AND ra.invalid_reason IS NULL
 	AND (	-- prevent duplication inserts (comment above says no issue with it but... caused issue)
-			rb.concept_code_2, 
-			ra.concept_code_2, 
+			rb.concept_code_2,
+			ra.concept_code_2,
 			'Subsumes'
 		) NOT IN (
-		SELECT 
-			concept_code_1, 
+		SELECT
+			concept_code_1,
 			concept_code_2,
-			relationship_id 
+			relationship_id
 		FROM concept_relationship_stage
 		);
 
@@ -559,6 +586,161 @@ FROM concept_relationship_stage
 WHERE concept_code_1 = '10746'
 	AND relationship_id = 'Has antineoplastic'
 	AND concept_code_2 = '14051';
+
+--17.1 Populate missing Regimen-to-Rx relationships
+-- after component mapping maintenance.
+-- Preserve existing relationships and manual deprecations.
+
+WITH relationship_mapping AS (
+    SELECT *
+    FROM (VALUES
+        ('Has antineoplastic',       'Has antineopl Rx'),
+        ('Has immunosuppressor',     'Has immunosuppr Rx'),
+        ('Has local therapy',        'Has local therap Rx'),
+        ('Has supportive med',       'Has support med Rx'),
+        ('Has AB-drug cjgt',         'Has AB-drug cjgt Rx'),
+        ('Has immunotherapy',        'Has immunotherapy Rx'),
+        ('Has targeted therapy',     'Has targeted tx Rx'),
+        ('Has cytotoxic chemo',      'Has cytotox chemo Rx'),
+        ('Has radioconjugate',       'Has radiocjgt Rx'),
+        ('Has Has radioconjugate Rx', 'Has radiocjgt Rx'),
+        ('Has endocrine tx',         'Has endocrine tx Rx'),
+        ('Has radiotherapy',         'Has radiotherapy Rx'),
+        ('Has pept-drug cjgt',       'Has pept-drg cjg Rx'),
+        ('Has growth factor',        'Has growth factor Rx'),
+        ('Has allo suppressor',      'Has allo suppr Rx'),
+        ('Has restorative tx',       'Has restorative Rx')
+    ) AS t(source_relationship, derived_relationship)
+),
+
+candidate_relationships AS (
+    SELECT DISTINCT
+        cs1.concept_code AS concept_code_1,
+        drug.concept_code AS concept_code_2,
+        cs1.vocabulary_id AS vocabulary_id_1,
+        drug.vocabulary_id AS vocabulary_id_2,
+        rm.derived_relationship AS relationship_id,
+        v.latest_update AS valid_start_date,
+        DATE '2099-12-31' AS valid_end_date
+    FROM concept_stage cs1
+
+    JOIN concept_relationship_stage r
+      ON r.concept_code_1 = cs1.concept_code
+     AND r.vocabulary_id_1 = cs1.vocabulary_id
+     AND r.invalid_reason IS NULL
+
+    JOIN relationship_mapping rm
+      ON rm.source_relationship = r.relationship_id
+
+    JOIN concept_stage cs2
+      ON cs2.concept_code = r.concept_code_2
+     AND cs2.vocabulary_id = r.vocabulary_id_2
+     AND cs2.concept_class_id = 'Component'
+     AND cs2.invalid_reason IS NULL
+
+    JOIN concept_relationship_stage r2
+      ON r2.concept_code_1 = cs2.concept_code
+     AND r2.vocabulary_id_1 = cs2.vocabulary_id
+     AND r2.relationship_id = 'Maps to'
+     AND r2.invalid_reason IS NULL
+
+    JOIN concept drug
+      ON drug.concept_code = r2.concept_code_2
+     AND drug.vocabulary_id = r2.vocabulary_id_2
+     AND drug.vocabulary_id IN ('RxNorm', 'RxNorm Extension')
+     AND drug.standard_concept = 'S'
+     AND drug.invalid_reason IS NULL
+
+    JOIN vocabulary v
+      ON v.vocabulary_id = cs1.vocabulary_id
+     AND v.latest_update IS NOT NULL
+
+    WHERE cs1.vocabulary_id = 'HemOnc'
+      AND cs2.vocabulary_id = 'HemOnc'
+      AND cs1.concept_class_id IN (
+          'Regimen', 'Synthetic Regimen'
+      )
+      AND cs1.invalid_reason IS NULL
+),
+
+missing_relationships AS (
+    SELECT c.*
+    FROM candidate_relationships c
+    JOIN relationship rel
+      ON rel.relationship_id = c.relationship_id
+
+    -- Do not overwrite existing stage records,
+    -- including deprecated relationships.
+    WHERE NOT EXISTS (
+        SELECT 1
+        FROM concept_relationship_stage s
+        WHERE s.concept_code_1 = c.concept_code_1
+          AND s.concept_code_2 = c.concept_code_2
+          AND s.vocabulary_id_1 = c.vocabulary_id_1
+          AND s.vocabulary_id_2 = c.vocabulary_id_2
+          AND s.relationship_id = c.relationship_id
+    )
+
+    -- Preserve explicit manual deprecations
+    -- in both relationship directions.
+    AND NOT EXISTS (
+        SELECT 1
+        FROM concept_relationship_manual m
+        WHERE m.invalid_reason IS NOT NULL
+          AND (
+              (
+                  m.concept_code_1 = c.concept_code_1
+                  AND m.concept_code_2 = c.concept_code_2
+                  AND m.vocabulary_id_1 = c.vocabulary_id_1
+                  AND m.vocabulary_id_2 = c.vocabulary_id_2
+                  AND m.relationship_id = c.relationship_id
+              )
+              OR
+              (
+                  m.concept_code_1 = c.concept_code_2
+                  AND m.concept_code_2 = c.concept_code_1
+                  AND m.vocabulary_id_1 = c.vocabulary_id_2
+                  AND m.vocabulary_id_2 = c.vocabulary_id_1
+                  AND m.relationship_id = rel.reverse_relationship_id
+              )
+          )
+    )
+
+    -- Preserve deprecated reverse stage records.
+    AND NOT EXISTS (
+        SELECT 1
+        FROM concept_relationship_stage s
+        WHERE s.concept_code_1 = c.concept_code_2
+          AND s.concept_code_2 = c.concept_code_1
+          AND s.vocabulary_id_1 = c.vocabulary_id_2
+          AND s.vocabulary_id_2 = c.vocabulary_id_1
+          AND s.relationship_id = rel.reverse_relationship_id
+          AND s.invalid_reason IS NOT NULL
+    )
+)
+
+
+INSERT INTO concept_relationship_stage (
+    concept_code_1,
+    concept_code_2,
+    vocabulary_id_1,
+    vocabulary_id_2,
+    relationship_id,
+    valid_start_date,
+    valid_end_date,
+    invalid_reason
+)
+SELECT
+    concept_code_1,
+    concept_code_2,
+    vocabulary_id_1,
+    vocabulary_id_2,
+    relationship_id,
+    valid_start_date,
+    valid_end_date,
+    NULL
+FROM missing_relationships
+ON CONFLICT DO NOTHING;
 
 --18. Build reverse relationship. This is necessary for next point
 INSERT INTO concept_relationship_stage (

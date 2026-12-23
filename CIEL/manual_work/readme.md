@@ -2,7 +2,7 @@
 
 ## Input
 
-Use the approved `concept_relationship_manual_updated.csv` as the single manual update input. Preserve and export the existing `concept_relationship_manual` table before applying updates.
+Use the approved [concept_relationship_manual_updated.csv](https://drive.google.com/file/d/1LCnaBEBU8Tj3q562K2cGJIQHra5JisC0/view?usp=sharing) as the single manual update input. Preserve and export the existing `concept_relationship_manual` table before applying updates.
 
 The CSV uses the standard eight columns in this order:
 

@@ -1,3 +1,21 @@
+/**************************************************************************
+* Copyright 2016 Observational Health Data Sciences and Informatics (OHDSI)
+*
+* Licensed under the Apache License, Version 2.0 (the "License");
+* you may not use this file except in compliance with the License.
+* You may obtain a copy of the License at
+*
+* http://www.apache.org/licenses/LICENSE-2.0
+*
+* Unless required by applicable law or agreed to in writing, software
+* distributed under the License is distributed on an "AS IS" BASIS,
+* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+* See the License for the specific language governing permissions and
+* limitations under the License.
+*
+* Author: Denys Kaduk
+* Date: 2025, 2026
+**************************************************************************/
 CREATE OR REPLACE FUNCTION sources.load_ciel_source_versions(
   p_limit integer DEFAULT 100,
   p_sleep_seconds numeric DEFAULT 0.2
@@ -19,8 +37,7 @@ BEGIN
   IF p_limit IS NULL OR p_limit < 1 OR p_sleep_seconds IS NULL OR p_sleep_seconds < 0 THEN
     RAISE EXCEPTION 'p_limit must be positive; p_sleep_seconds must be nonnegative';
   END IF;
-  -- external_exports is omitted by OCL unless explicitly requested. Keep the list serializer:
-  -- it provides created_at/updated_at and released, unlike verbose detail fields.
+  -- Use the OCL list serializer for release and timestamp fields.
   v_url := 'https://api.openconceptlab.org/orgs/CIEL/sources/CIEL/versions/?limit='
            || LEAST(p_limit, 100) || '&page=1&includeExternalExports=true';
   WHILE v_url IS NOT NULL LOOP

@@ -12,9 +12,9 @@
 * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 * See the License for the specific language governing permissions and
 * limitations under the License.
-* 
-* Authors: Denys Kaduk, Polina Talapova
-* Date: 2025
+*
+* Author: Denys Kaduk
+* Date: 2025, 2026
 **************************************************************************/
 
 CREATE SCHEMA IF NOT EXISTS sources;
@@ -82,8 +82,8 @@ CREATE TABLE IF NOT EXISTS sources.ciel_concepts (
   extras               jsonb,
   names                jsonb,       -- all names
   descriptions         jsonb,       -- all descriptions
-  property             jsonb,       -- all properies
-  raw                  jsonb,       -- full JSON for debug
+  property             jsonb,       -- all properties
+  raw                  jsonb,       -- full source JSON
   pulled_at            timestamptz DEFAULT now()
 );
 
@@ -225,8 +225,7 @@ CREATE TABLE IF NOT EXISTS sources.ciel_concept_descriptions (
   PRIMARY KEY (concept_id, description_key)
 );
 
--- All source names/descriptions remain in the base tables, including retired ones.
--- Consumers that need current synonyms should use these views (or filter retired).
+-- Views expose current names and descriptions.
 CREATE OR REPLACE VIEW sources.ciel_concept_names_active AS
 SELECT * FROM sources.ciel_concept_names WHERE NOT COALESCE(retired, false);
 

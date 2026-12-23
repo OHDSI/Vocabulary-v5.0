@@ -1,0 +1,41 @@
+/**************************************************************************
+* Copyright 2016 Observational Health Data Sciences and Informatics (OHDSI)
+*
+* Licensed under the Apache License, Version 2.0 (the "License");
+* you may not use this file except in compliance with the License.
+* You may obtain a copy of the License at
+*
+* http://www.apache.org/licenses/LICENSE-2.0
+*
+* Unless required by applicable law or agreed to in writing, software
+* distributed under the License is distributed on an "AS IS" BASIS,
+* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+* See the License for the specific language governing permissions and
+* limitations under the License.
+*
+* Authors: Polina Talapova, Maksym Trofymenko, Christian Reich, Timur Vakhitov, Michael Kallfelz
+* OpenAI Dot (ChatGPT) assisted with code refactoring, documentation, mapping quality
+* assurance, and reproducibility testing; final curation and release decisions
+* remain the responsibility of the human authors.
+* Date: 2026, 2025, 2021, 2020
+**************************************************************************/
+\set ON_ERROR_STOP on
+-- Run CIEL staging transactionally in the prepared development schema.
+BEGIN;
+-- Capture active mapping keys for post-update metadata.
+CREATE TEMP TABLE ciel_metadata_active_before ON COMMIT PRESERVE ROWS AS
+SELECT DISTINCT current_schema()::text AS workspace_schema, s.concept_code AS source_code, t.vocabulary_id AS target_vocabulary_id,
+       t.concept_code AS target_code, cr.relationship_id
+FROM concept_relationship cr
+JOIN concept s ON s.concept_id=cr.concept_id_1 AND s.vocabulary_id='CIEL'
+JOIN concept t ON t.concept_id=cr.concept_id_2
+WHERE cr.relationship_id IN ('Maps to','Maps to value')
+  AND cr.invalid_reason IS NULL
+  AND DATE '2026-11-25' BETWEEN cr.valid_start_date AND cr.valid_end_date;
+CREATE UNIQUE INDEX ON ciel_metadata_active_before(source_code,target_vocabulary_id,target_code,relationship_id);
+
+\ir maps_for_load_stage.sql
+\ir manual_work/crm_changes.sql
+\ir load_stage.sql
+\ir vocab_specific_checks/load_stage_qa.sql
+COMMIT;

@@ -1,4 +1,55 @@
---- Total script execution time: 1m 43s
+/**************************************************************************
+* Copyright 2016 Observational Health Data Sciences and Informatics (OHDSI)
+*
+* Licensed under the Apache License, Version 2.0 (the "License");
+* you may not use this file except in compliance with the License.
+* You may obtain a copy of the License at
+*
+* http://www.apache.org/licenses/LICENSE-2.0
+*
+* Unless required by applicable law or agreed to in writing, software
+* distributed under the License is distributed on an "AS IS" BASIS,
+* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+* See the License for the specific language governing permissions and
+* limitations under the License.
+*
+* Authors: Polina Talapova, Maksym Trofymenko, Christian Reich, Timur Vakhitov, Michael Kallfelz
+* OpenAI Dot (ChatGPT) assisted with code refactoring, documentation, mapping quality
+* assurance, and reproducibility testing; final curation and release decisions
+* remain the responsibility of the human authors.
+* Date: 2026, 2025, 2021, 2020
+**************************************************************************/
+-- Validate the development schema and source release.
+DO $_$
+BEGIN
+    IF current_schema() IS NULL OR current_schema() !~ '^dev_'
+       OR to_regclass(format('%I.concept', current_schema())) IS NULL
+       OR to_regclass(format('%I.concept_relationship', current_schema())) IS NULL
+       OR to_regclass(format('%I.concept_ancestor', current_schema())) IS NULL
+    THEN RAISE EXCEPTION 'Expected a development workspace with the full vocabulary baseline';
+    END IF;
+    IF EXISTS (
+        SELECT 1
+        FROM unnest(ARRAY[
+            'maps_for_load_stage','ciel_mapping_lookup','ciel_rank_1_same_as',
+            'ciel_rank_1_narrower_than','ciel_rank_1_broader_than',
+            'ciel_rank_2_same_as','ciel_rank_2_narrower_than','ciel_rank_2_broader_than',
+            'missing_drugs_rank_1','ciel_unmapped'
+        ]) AS work(name)
+        WHERE to_regclass(work.name) IS NOT NULL
+          AND to_regclass(work.name) IS DISTINCT FROM
+              to_regclass(format('%I.%I',current_schema(),work.name))
+    ) THEN RAISE EXCEPTION 'A ranking table resolves outside the current development workspace';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM sources.ciel_source_versions WHERE version='v2026-11-25' AND released IS TRUE)
+       OR NOT EXISTS (SELECT 1 FROM sources.ciel_concepts)
+       OR NOT EXISTS (SELECT 1 FROM sources.ciel_mappings)
+       OR EXISTS (SELECT 1 FROM sources.ciel_concepts WHERE pulled_source_version IS DISTINCT FROM 'v2026-11-25')
+       OR EXISTS (SELECT 1 FROM sources.ciel_mappings WHERE pulled_source_version IS DISTINCT FROM 'v2026-11-25')
+    THEN RAISE EXCEPTION 'Expected the complete released CIEL v2026-11-25 source snapshot';
+    END IF;
+END $_$;
+
 /* ===========================================================
    PREPARE CIEL SOURCE MAPPING LOOKUP FOR THE LOAD STAGE
    =========================================================== */
@@ -54,6 +105,8 @@ src AS (
   WHERE cm.retired = FALSE                          -- only active mappings
     AND cm.map_type IN ('SAME-AS','NARROWER-THAN','BROADER-THAN')
     AND cm.to_concept_code IS NOT NULL
+    AND rtrim(btrim(cm.from_source_url), '/') IN ('/orgs/CIEL/sources/CIEL',
+        'https://api.openconceptlab.org/orgs/CIEL/sources/CIEL')
 ),
 /* ===========================================================
    2) Attach OMOP target concept provided by CIEL
@@ -86,6 +139,9 @@ SELECT DISTINCT source_code,
        target_standard_concept,
        target_invalid_reason
 FROM map);
+-- The same lookup is reused by the legacy rank branches.
+CREATE INDEX ON ciel_mapping_lookup (source_code);
+
 /* ===========================================================
    RANK 1 SAME-AS
    =========================================================== */
@@ -375,7 +431,7 @@ SELECT * FROM many_same_as_first_value_disorder
 UNION ALL
 SELECT * FROM many_same_as_first_value_others
 UNION ALL
-SELECT * FROM many_same_as_name_similarity_disorder; -- 37303 (36116)
+SELECT * FROM many_same_as_name_similarity_disorder;
 /* ===========================================================
    RANK 1 NARROWER-THAN
    =========================================================== */
@@ -416,14 +472,14 @@ nt_multi AS (
     JOIN nt_counts c USING (source_code)
     WHERE c.nt_cnt > 1
 ),
--- Hard-coded exclusions for "and/or" composite diagnoses/mappings (they have maps in the concept_relationship_manual)
+-- Composite diagnoses covered by manual mappings.
 bad_composite_codes AS (
     SELECT unnest(ARRAY[
         '142746','142747','142791','145185','146687','146774','146785',
         '127253','127274','136617','131951'
     ]) AS source_code
 ),
--- Hard-coded exclusions for vaccination procedures (to preserve maps to drugs only)
+-- Vaccination procedure exceptions.
 vaccine_procedure_codes AS (
     SELECT unnest(ARRAY[
         '166356','166147','166145','166144','166143','166142'
@@ -722,7 +778,7 @@ SELECT * FROM many_narrower_drugs_and_regimens_rx
 UNION ALL
 SELECT * FROM many_narrower_regimens_sn
 UNION ALL
-SELECT * FROM many_narrower_composite_2; -- 15203
+SELECT * FROM many_narrower_composite_2;
 /* ===========================================================
    RANK 1 BROADER-THAN
    =========================================================== */
@@ -762,7 +818,7 @@ bt_multi AS (
 ),
 /* ===========================================================
    3.01: 1 BROADER-THAN SNOMED only
-   - No SAME-AS / NARROWER-THAN rank already assigned
+   - Remaining sources after SAME-AS / NARROWER-THAN
    =========================================================== */
 one_broader AS (
     SELECT
@@ -841,8 +897,7 @@ WITH mapped AS (
     UNION ALL
     SELECT * FROM ciel_rank_1_broader_than
 ),
--- Base: combo Drug/Misc rows with non-standard targets
--- for sources whose rank-1 mappings are ONLY Ingredients
+-- Combination drugs ranked only to ingredients.
 base AS (
     SELECT DISTINCT
         a.source_code,
@@ -856,7 +911,7 @@ base AS (
       AND a.target_standard_concept IS NULL
       -- Source has at least one rank-1 mapping to an Ingredient
       AND EXISTS (SELECT 1 FROM mapped m WHERE m.source_code = a.source_code AND m.target_concept_class_id = 'Ingredient')
-      -- Source has no rank-1 mappings to other Drug concept classes
+      -- Rank-1 drug targets are limited to ingredients.
       AND NOT EXISTS (SELECT 1 FROM mapped m WHERE m.source_code = a.source_code AND m.target_concept_class_id <> 'Ingredient' AND m.target_domain_id = 'Drug')
       -- Exclude CVX rank-1 mappings (vaccines handled separately)
       AND NOT EXISTS (SELECT 1 FROM mapped m WHERE m.source_code = a.source_code AND m.target_vocabulary_id = 'CVX')
@@ -917,7 +972,7 @@ GROUP BY
   target_concept_class_id,
   target_standard_concept,
   target_invalid_reason,
-  relationship_id; -- (90)
+  relationship_id;
 /* ===========================================================
    RANK 2 SAME AS (from non-standard CIEL maps to standard OMOP)
    =========================================================== */
@@ -1127,7 +1182,7 @@ SELECT * FROM many_non_s_same_as_cvx
 UNION ALL
 SELECT * FROM many_non_s_same_as_rx
 UNION ALL
-SELECT * FROM many_non_s_same_as_other; -- 6028
+SELECT * FROM many_non_s_same_as_other;
 /* ===========================================================
    RANK 2 NARROWER-THAN
    =========================================================== */
@@ -1135,7 +1190,7 @@ DROP TABLE IF EXISTS ciel_rank_2_narrower_than;
 CREATE TABLE ciel_rank_2_narrower_than AS
 WITH
 /* ===========================================================
-   Base: unmapped CIEL rows not covered by rank-1 or rank-2 SAME-AS
+   Base: remaining CIEL rows after rank 1 and rank 2 SAME-AS
    =========================================================== */
 therapeutic_regimens AS (
     SELECT descendant_concept_id
@@ -1348,13 +1403,13 @@ SELECT * FROM many_non_s_narrower_vaccine
 UNION ALL
 SELECT * FROM many_non_s_narrower_drug_regimen
 UNION ALL
-SELECT * FROM many_non_s_narrower_others; -- 630
+SELECT * FROM many_non_s_narrower_others;
 
 DROP TABLE IF EXISTS ciel_rank_2_broader_than;
 CREATE TABLE ciel_rank_2_broader_than AS
 WITH
 /* ===========================================================
-   Base: remaining unmapped rows not covered by rank-1 / rank-2 SAME-AS / NARROWER-THAN
+   Base: remaining CIEL rows after prior rank assignments
    =========================================================== */
 unmapped AS (
     SELECT l.*
@@ -1554,7 +1609,7 @@ problematic_standard AS (
 )
 SELECT * FROM no_standard
 UNION ALL
-SELECT * FROM problematic_standard; -- 1160
+SELECT * FROM problematic_standard;
 /* ===========================================================
    2.15: Missing SNOMED Regimens
    =========================================================== */
@@ -1603,7 +1658,7 @@ missing_regimens_sn AS (
       AND NOT EXISTS (SELECT 1 FROM ranked_sources m JOIN regimen_descendants rd ON rd.descendant_concept_id = m.target_concept_id WHERE m.source_code = n.source_code)
 )
 SELECT *
-FROM missing_regimens_sn; -- 23
+FROM missing_regimens_sn;
 /* ===========================================================
     Mapping output for the load stage
    =========================================================== */
@@ -1635,6 +1690,7 @@ WITH pairs AS (
     FROM maps_for_load_stage m1
     JOIN maps_for_load_stage m2
       ON m1.source_code = m2.source_code
+     AND m1.relationship_id = 'Maps to' AND m2.relationship_id = 'Maps to'
      AND m1.target_concept_id <> m2.target_concept_id
     JOIN concept_ancestor ca
       ON ca.ancestor_concept_id   = m1.target_concept_id
@@ -1651,6 +1707,7 @@ annotated AS (
     JOIN maps_for_load_stage mp
       ON mp.source_code       = p.source_code
      AND mp.target_concept_id = p.parent_id
+     AND mp.relationship_id = 'Maps to'
     UNION
     SELECT DISTINCT
         p.source_code,
@@ -1662,6 +1719,7 @@ annotated AS (
     JOIN maps_for_load_stage mc
       ON mc.source_code       = p.source_code
      AND mc.target_concept_id = p.child_id
+     AND mc.relationship_id = 'Maps to'
 ),
 to_delete AS (
     SELECT a.source_code,
@@ -1693,22 +1751,23 @@ to_delete AS (
 DELETE FROM maps_for_load_stage m
 USING to_delete d
 WHERE m.source_code = d.source_code
-  AND m.target_concept_id = d.target_concept_id; -- 263
+  AND m.target_concept_id = d.target_concept_id
+  AND m.relationship_id = 'Maps to';
   
 -- Remove wrong automated non-S-to-S OMOP crosswalks
 DELETE
 FROM maps_for_load_stage
 WHERE source_code IN ('163068','163063') -- 5FU / Leucovorin
-AND   target_concept_id IN (37498183);
+AND   target_concept_id IN (37498183)
+AND   relationship_id = 'Maps to';
 
 DELETE
 FROM maps_for_load_stage
 WHERE source_code IN ('167458','162201')
-AND   target_concept_id IN (19011093); -- 2 (tenofovir vs tenofovir disoproxil)
+AND   target_concept_id IN (19011093)
+AND   relationship_id = 'Maps to'; -- tenofovir vs tenofovir disoproxil
 
---- Remove wrong ingredients which came from automated non-S-to-S OMOP crosswalks
--- for multi-ingredient Drug concepts where the number of mapped ingredients
--- does not match the number inferred from the name pattern.
+-- Remove known incorrect crosswalk ingredients in mismatched combination drugs.
 WITH mapping_counts AS (
     SELECT
         source_name,
@@ -1720,8 +1779,7 @@ WITH mapping_counts AS (
     GROUP BY source_name
 ),
 problematic_sources AS (
-    -- Drug names that look like combinations but whose mapped ingredient
-    -- count is inconsistent with the number inferred from the name.
+    -- Identify ingredient count discrepancies.
     SELECT
         source_name,
         expected_ingredient_count,
@@ -1760,9 +1818,10 @@ candidates AS (
 DELETE FROM maps_for_load_stage m
 USING candidates c
 WHERE m.source_code = c.source_code
-AND m.target_concept_id = c.target_concept_id; --27
+AND m.target_concept_id = c.target_concept_id
+AND m.relationship_id = 'Maps to';
 
--- Remove mappings for selected codes that have better manual mappings OR are on hold until the OHDSI Standardized Vocabularies are refreshed with the new SNOMED/RxNorm target concepts for them.
+-- Hold selected mappings for manual curation or vocabulary updates.
 DELETE
 FROM maps_for_load_stage
 WHERE source_code IN ('78629','104528','166655','140730','11080','112044','159933','145185','144441', '169187', '163435', '163200',
@@ -1773,7 +1832,164 @@ WHERE source_code IN ('78629','104528','166655','140730','11080','112044','15993
 '148962', '150479', '150490', '150739', '152567', '153322', '153645', '153741', '154445', '155493', '155785', '156047', '160078', '160151',
 '160152', '160153', '160154', '160161', '160232', '160596', '160654', '160981', '161030', '161031', '161032', '161180', '163036', '163065',
 '163066', '163067', '163069', '163072', '1632', '163338', '163738', '163825', '165087', '166007', '166014', '167717', '167785', '168736',
-'169533', '170172', '5092', '5272', '5275', '5596', '85471'); -- 165
+'169533', '170172', '5092', '5272', '5275', '5596', '85471');
+
+-- Resolve explicit MAPS TO bundles; OMOP-Standard uses concept IDs.
+CREATE TEMP TABLE ciel_direct_input AS
+WITH raw AS (
+    SELECT DISTINCT btrim(m.from_concept_code) AS source_code,
+           btrim(m.to_source_name) AS target_namespace, btrim(m.to_concept_code) AS raw_code
+    FROM sources.ciel_mappings m
+    JOIN sources.ciel_concepts c ON c.id = btrim(m.from_concept_code) AND c.retired IS FALSE
+    WHERE m.retired IS FALSE AND m.is_latest_version IS NOT FALSE
+      AND upper(btrim(m.map_type)) = 'MAPS TO'
+      AND rtrim(btrim(m.from_source_url), '/') IN ('/orgs/CIEL/sources/CIEL',
+            'https://api.openconceptlab.org/orgs/CIEL/sources/CIEL')
+      AND rtrim(btrim(m.to_source_url), '/') IN (
+          '/orgs/OHDSI/sources/' || btrim(m.to_source_name),
+          'https://api.openconceptlab.org/orgs/OHDSI/sources/' || btrim(m.to_source_name))
+      AND btrim(m.to_source_name) IN ('OMOP-Standard','OMOP-Extension','OMOP-RxNorm-Extension')
+)
+SELECT raw.*, CASE
+    WHEN target_namespace = 'OMOP-Standard' AND raw_code ~ '^[1-9][0-9]{0,9}$'
+    THEN CASE WHEN raw_code::bigint <= 2147483647 THEN raw_code::integer END
+END AS raw_id
+FROM raw;
+CREATE INDEX ON ciel_direct_input (source_code);
+
+CREATE TEMP TABLE ciel_direct_rank AS
+WITH resolved AS (
+    SELECT i.*, c.concept_id, c.standard_concept, c.invalid_reason, c.valid_start_date, c.valid_end_date
+    FROM ciel_direct_input i
+    LEFT JOIN concept c ON c.concept_id = i.raw_id
+    WHERE i.target_namespace = 'OMOP-Standard'
+
+    UNION ALL
+
+    SELECT i.*, c.concept_id, c.standard_concept, c.invalid_reason, c.valid_start_date, c.valid_end_date
+    FROM ciel_direct_input i
+    LEFT JOIN concept c ON c.concept_code = i.raw_code
+      AND c.vocabulary_id = CASE i.target_namespace WHEN 'OMOP-Extension' THEN 'OMOP Extension'
+                            ELSE 'RxNorm Extension' END
+    WHERE i.target_namespace <> 'OMOP-Standard'
+), unique_input AS (
+    SELECT source_code, target_namespace, raw_code, min(concept_id) AS concept_id
+    FROM resolved
+    WHERE invalid_reason IS NULL AND DATE '2026-11-25' BETWEEN valid_start_date AND valid_end_date
+    GROUP BY 1,2,3 HAVING count(*) = 1
+), ranked AS (
+    SELECT i.*, c.concept_id AS target_concept_id, 1 AS rank_num
+    FROM unique_input i
+    JOIN concept c USING (concept_id)
+    WHERE c.standard_concept = 'S'
+
+    UNION ALL
+
+    SELECT i.*, min(t.concept_id) AS target_concept_id, 2 AS rank_num
+    FROM unique_input i
+    JOIN concept c USING (concept_id)
+    JOIN concept_relationship r ON r.concept_id_1 = c.concept_id
+      AND r.relationship_id IN ('Maps to','Maps to value')
+      AND r.invalid_reason IS NULL
+      AND DATE '2026-11-25' BETWEEN r.valid_start_date AND r.valid_end_date
+    LEFT JOIN concept t ON t.concept_id = r.concept_id_2 AND t.standard_concept = 'S'
+      AND t.invalid_reason IS NULL
+      AND DATE '2026-11-25' BETWEEN t.valid_start_date AND t.valid_end_date
+    WHERE COALESCE(c.standard_concept,'') <> 'S'
+    GROUP BY i.source_code,i.target_namespace,i.raw_code,i.concept_id
+    HAVING count(DISTINCT r.concept_id_2) FILTER (WHERE r.relationship_id = 'Maps to') = 1
+       AND count(DISTINCT t.concept_id) FILTER (WHERE r.relationship_id = 'Maps to') = 1
+       AND count(*) FILTER (WHERE r.relationship_id = 'Maps to value') = 0
+), complete_source AS (
+    SELECT i.source_code FROM ciel_direct_input i
+    LEFT JOIN ranked r ON (r.source_code,r.target_namespace,r.raw_code) IS NOT DISTINCT FROM
+                          (i.source_code,i.target_namespace,i.raw_code)
+    GROUP BY i.source_code HAVING count(*) = count(r.target_concept_id)
+)
+SELECT r.source_code, r.target_concept_id, min(r.rank_num) AS rank_num
+FROM ranked r JOIN complete_source b USING (source_code)
+GROUP BY 1,2;
+
+-- Preserve legacy question/value mapping families.
+CREATE TEMP TABLE ciel_rank_value_source AS
+SELECT DISTINCT source_code FROM maps_for_load_stage WHERE relationship_id = 'Maps to value';
+CREATE UNIQUE INDEX ON ciel_rank_value_source (source_code);
+-- Include active manual value relationships from the working schema.
+DO $_$
+BEGIN
+    IF to_regclass(format('%I.concept_relationship_manual',current_schema())) IS NOT NULL THEN
+        INSERT INTO ciel_rank_value_source
+        SELECT concept_code_1 FROM concept_relationship_manual
+        WHERE vocabulary_id_1='CIEL' AND relationship_id='Maps to value'
+          AND invalid_reason IS NULL
+          AND DATE '2026-11-25' BETWEEN valid_start_date AND valid_end_date
+        ON CONFLICT DO NOTHING;
+    END IF;
+    IF to_regclass(format('%I.concept_relationship_manual_updated',current_schema())) IS NOT NULL THEN
+        INSERT INTO ciel_rank_value_source
+        SELECT concept_code_1 FROM concept_relationship_manual_updated
+        WHERE vocabulary_id_1='CIEL' AND relationship_id='Maps to value'
+          AND NULLIF(btrim(invalid_reason),'') IS NULL
+          AND DATE '2026-11-25' BETWEEN valid_start_date AND valid_end_date
+        ON CONFLICT DO NOTHING;
+    END IF;
+END $_$;
+
+-- Hold the specified ambiguous ingredient alias pairs for review.
+CREATE TEMP TABLE ciel_direct_alias_review AS
+SELECT a.source_code,a.first_id,a.second_id
+FROM (VALUES ('169957',37353402,36849634),('170161',37353901,36855359))
+     a(source_code,first_id,second_id)
+JOIN ciel_direct_rank first ON (first.source_code,first.target_concept_id) = (a.source_code,a.first_id)
+JOIN ciel_direct_rank second ON (second.source_code,second.target_concept_id) = (a.source_code,a.second_id);
+
+
+-- Replace unprotected legacy candidates; report incomplete explicit bundles.
+DELETE FROM maps_for_load_stage m
+WHERE EXISTS (SELECT 1 FROM ciel_direct_input d WHERE d.source_code = m.source_code)
+  AND NOT EXISTS (SELECT 1 FROM ciel_rank_value_source v WHERE v.source_code = m.source_code);
+
+INSERT INTO maps_for_load_stage
+SELECT r.source_code,c.display_name,c.concept_class,'MAPS TO',t.concept_id,
+       t.concept_code,t.concept_name,t.vocabulary_id,t.domain_id,t.concept_class_id,
+       t.standard_concept,t.invalid_reason,'Maps to',r.rank_num,
+       CASE r.rank_num WHEN 1 THEN 'D1: Released direct MAPS TO'
+                       ELSE 'D2: Released MAPS TO via one eligible crosswalk' END
+FROM ciel_direct_rank r
+JOIN sources.ciel_concepts c ON c.id = r.source_code
+JOIN concept t ON t.concept_id = r.target_concept_id
+WHERE NOT EXISTS (SELECT 1 FROM ciel_rank_value_source v WHERE v.source_code = r.source_code)
+  AND NOT EXISTS (SELECT 1 FROM ciel_direct_alias_review h WHERE h.source_code = r.source_code);
+
+-- Report incomplete bundles and multiple ingredients.
+SELECT i.source_code, count(*) AS explicit_edges
+FROM ciel_direct_input i
+WHERE NOT EXISTS (SELECT 1 FROM ciel_direct_rank r WHERE r.source_code = i.source_code)
+  AND NOT EXISTS (SELECT 1 FROM ciel_rank_value_source v WHERE v.source_code = i.source_code)
+GROUP BY 1 ORDER BY 1;
+
+SELECT m.source_code,array_agg(DISTINCT m.target_concept_id ORDER BY m.target_concept_id) AS ingredient_targets
+FROM maps_for_load_stage m
+WHERE m.rule_applied LIKE 'D%' AND m.relationship_id='Maps to'
+  AND m.target_concept_class_id='Ingredient'
+GROUP BY 1 HAVING count(DISTINCT m.target_concept_id)>1 ORDER BY 1;
+
+DROP TABLE ciel_direct_input;
+DROP TABLE ciel_direct_rank;
+SELECT source_code,first_id,second_id FROM ciel_direct_alias_review ORDER BY 1;
+
+DROP TABLE ciel_direct_alias_review;
+DROP TABLE ciel_rank_value_source;
+
+-- Deduplicate exact typed relationships.
+WITH repeated AS (
+    SELECT ctid, row_number() OVER (
+      PARTITION BY source_code,target_vocabulary_id,target_concept_code,relationship_id
+      ORDER BY rank_num,rule_applied,target_concept_id,source_name,ctid) AS n
+    FROM maps_for_load_stage
+)
+DELETE FROM maps_for_load_stage m
+USING repeated r WHERE m.ctid=r.ctid AND r.n>1;
 
 -- Clean up - remove all interim tables
 DROP TABLE ciel_mapping_lookup;

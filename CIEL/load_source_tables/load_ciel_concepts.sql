@@ -1,3 +1,21 @@
+/**************************************************************************
+* Copyright 2016 Observational Health Data Sciences and Informatics (OHDSI)
+*
+* Licensed under the Apache License, Version 2.0 (the "License");
+* you may not use this file except in compliance with the License.
+* You may obtain a copy of the License at
+*
+* http://www.apache.org/licenses/LICENSE-2.0
+*
+* Unless required by applicable law or agreed to in writing, software
+* distributed under the License is distributed on an "AS IS" BASIS,
+* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+* See the License for the specific language governing permissions and
+* limitations under the License.
+*
+* Author: Denys Kaduk
+* Date: 2025, 2026
+**************************************************************************/
 -- NULL source version reads HEAD. A specified source version forces a full load.
 CREATE OR REPLACE FUNCTION sources.load_ciel_concepts(
   p_mode text DEFAULT 'full',
@@ -50,12 +68,11 @@ BEGIN
   IF v_mode = 'delta' THEN
     SELECT COALESCE(p_updated_since, max(updated_on), '1970-01-01'::timestamptz)
       INTO v_since FROM sources.ciel_concepts;
-    -- Inclusive overlap avoids losing rows with the same timestamp or fractional seconds.
+    -- Include the boundary timestamp.
     v_url := v_url || '&updatedSince=' || sources.ocl_urlencode(
       to_char((v_since - interval '1 second') AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US'));
   END IF;
-  -- Validate and stage every API row before choosing one revision per concept.
-  -- This handles duplicate IDs both within a page and across page boundaries.
+  -- Stage API rows and select one revision per concept.
   CREATE TEMP TABLE IF NOT EXISTS ciel_concept_api_rows (
     api_row bigint PRIMARY KEY,
     payload jsonb NOT NULL
@@ -92,10 +109,8 @@ BEGIN
   SELECT count(DISTINCT payload->>'id') INTO v_expected_unique
   FROM pg_temp.ciel_concept_api_rows;
 
-  -- HEAD prefers is_latest_version. Fixed snapshots ignore that global flag:
-  -- a revision in an older snapshot may legitimately have is_latest_version=false.
-  -- Revision creation/update times, version and payload break remaining ties.
-  -- Normalize names/descriptions from the selected payload only, without mixing revisions.
+  -- Select the revision within the requested snapshot; use is_latest_version for HEAD.
+  -- Normalize names and descriptions from the selected revision.
   FOR v_items IN
     WITH winners AS (
       SELECT DISTINCT ON (payload->>'id') payload
@@ -179,7 +194,7 @@ BEGIN
       collection_versions = EXCLUDED.collection_versions,
       pulled_source_version = EXCLUDED.pulled_source_version;
 
-    -- Replace children of every refreshed concept, so deleted names cannot survive a delta load.
+    -- Replace names and descriptions for refreshed concepts.
     DELETE FROM sources.ciel_concept_names
     WHERE concept_id IN (SELECT x->>'id' FROM jsonb_array_elements(v_items) AS e(x));
     DELETE FROM sources.ciel_concept_descriptions

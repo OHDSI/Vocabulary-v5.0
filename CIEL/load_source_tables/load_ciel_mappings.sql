@@ -1,3 +1,21 @@
+/**************************************************************************
+* Copyright 2016 Observational Health Data Sciences and Informatics (OHDSI)
+*
+* Licensed under the Apache License, Version 2.0 (the "License");
+* you may not use this file except in compliance with the License.
+* You may obtain a copy of the License at
+*
+* http://www.apache.org/licenses/LICENSE-2.0
+*
+* Unless required by applicable law or agreed to in writing, software
+* distributed under the License is distributed on an "AS IS" BASIS,
+* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+* See the License for the specific language governing permissions and
+* limitations under the License.
+*
+* Author: Denys Kaduk
+* Date: 2025, 2026
+**************************************************************************/
 -- NULL source version reads HEAD. A specified source version forces a full load.
 CREATE OR REPLACE FUNCTION sources.load_ciel_mappings(
   p_mode text DEFAULT 'full',
@@ -47,7 +65,7 @@ BEGIN
   IF v_mode = 'delta' THEN
     SELECT COALESCE(p_updated_since, max(updated_on), '1970-01-01'::timestamptz)
       INTO v_since FROM sources.ciel_mappings;
-    -- Inclusive overlap avoids losing rows with the same timestamp or fractional seconds.
+    -- Include the boundary timestamp.
     v_url := v_url || '&updatedSince=' || sources.ocl_urlencode(
       to_char((v_since - interval '1 second') AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US'));
   END IF;

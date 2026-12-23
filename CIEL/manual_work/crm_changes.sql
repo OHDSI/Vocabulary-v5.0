@@ -1,102 +1,146 @@
--- 1. Refresh the CIEL manual mappings outside this script and load them as concept_relationship_manual_updated.
--- 2. Remove all CIEL mappings which have been processed automatically in maps_for_load_stage from the old concept_relationship_manual
-DELETE
-FROM concept_relationship_manual a
-WHERE EXISTS (SELECT 1
-              FROM maps_for_load_stage x
-              WHERE rank_num in (1,2) AND x.source_code = a.concept_code_1
-              AND a.vocabulary_id_1 = 'CIEL'
-              AND   x.target_concept_code = a.concept_code_2
-              AND   x.target_vocabulary_id = a.vocabulary_id_2
-              AND   x.relationship_id = a.relationship_id); -- 62
+/**************************************************************************
+* Copyright 2016 Observational Health Data Sciences and Informatics (OHDSI)
+*
+* Licensed under the Apache License, Version 2.0 (the "License");
+* you may not use this file except in compliance with the License.
+* You may obtain a copy of the License at
+*
+* http://www.apache.org/licenses/LICENSE-2.0
+*
+* Unless required by applicable law or agreed to in writing, software
+* distributed under the License is distributed on an "AS IS" BASIS,
+* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+* See the License for the specific language governing permissions and
+* limitations under the License.
+*
+* Authors: Polina Talapova, Maksym Trofymenko, Christian Reich, Timur Vakhitov, Michael Kallfelz
+* OpenAI Dot (ChatGPT) assisted with code refactoring, documentation, mapping quality
+* assurance, and reproducibility testing; final curation and release decisions
+* remain the responsibility of the human authors.
+* Date: 2026, 2025, 2021, 2020
+**************************************************************************/
+-- 1. Validate the single manual update input and reconcile exact decisions.
+-- Active exceptions and explicit D directives share the standard eight columns.
+DO $_$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM sources.ciel_source_versions
+                   WHERE version = 'v2026-11-25' AND released IS TRUE)
+       OR NOT EXISTS (SELECT 1 FROM sources.ciel_concepts)
+       OR EXISTS (SELECT 1 FROM sources.ciel_concepts
+                  WHERE pulled_source_version IS DISTINCT FROM 'v2026-11-25')
+    THEN RAISE EXCEPTION 'Expected a single released CIEL v2026-11-25 snapshot';
+    END IF;
 
--- 3. Deprecate legacy manual mappings in concept_relationship_manual that are no longer present in concept_relationship_manual_updated.
--- Derive the latest valid CIEL snapshot date (vYYYY-MM-DD / YYYY-MM-DD)
-WITH snapshot_date AS (
-    SELECT MAX(
-             to_date(
-               regexp_replace(btrim(version), '^[vV]', ''),  -- strip leading v/V if present
-               'YYYY-MM-DD'
-             )
-           ) AS valid_end_date
-    FROM sources.ciel_source_versions
-    WHERE NULLIF(btrim(version), '') ~* '^v?\d{4}-\d{2}-\d{2}$'  -- keep only version-like strings
+    IF EXISTS (
+        SELECT 1 FROM concept_relationship_manual_updated a
+        WHERE a.vocabulary_id_1 IS DISTINCT FROM 'CIEL'
+           OR COALESCE(a.relationship_id,'') NOT IN ('Maps to','Maps to value')
+           OR NULLIF(btrim(a.concept_code_1),'') IS NULL
+           OR NULLIF(btrim(a.concept_code_2),'') IS NULL
+           OR NULLIF(btrim(a.vocabulary_id_2),'') IS NULL
+           OR COALESCE(NULLIF(btrim(a.invalid_reason),''),'') NOT IN ('','D')
+           OR a.valid_start_date IS NULL OR a.valid_end_date IS NULL
+           OR a.valid_start_date > a.valid_end_date
+           OR a.valid_start_date > DATE '2026-11-25'
+           OR (NULLIF(btrim(a.invalid_reason),'') IS NULL AND a.valid_end_date IS DISTINCT FROM DATE '2099-12-31')
+           OR (a.invalid_reason = 'D' AND a.valid_end_date > DATE '2026-11-25')
+    ) OR EXISTS (
+        SELECT 1 FROM concept_relationship_manual_updated a
+        GROUP BY a.concept_code_1,a.concept_code_2,a.vocabulary_id_1,a.vocabulary_id_2,a.relationship_id
+        HAVING count(*) > 1
+    ) THEN RAISE EXCEPTION 'Invalid or non-unique typed decision in concept_relationship_manual_updated';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1 FROM concept_relationship_manual_updated a
+        LEFT JOIN sources.ciel_concepts c ON c.id = a.concept_code_1 AND c.retired IS FALSE
+        WHERE NULLIF(a.invalid_reason,'') IS NULL AND (c.id IS NULL OR
+            (SELECT count(*) FROM concept t WHERE t.concept_code = a.concept_code_2
+              AND t.vocabulary_id = a.vocabulary_id_2 AND t.standard_concept = 'S'
+              AND t.invalid_reason IS NULL
+              AND DATE '2026-11-25' BETWEEN t.valid_start_date AND t.valid_end_date) <> 1)
+    ) THEN RAISE EXCEPTION 'Manual approval requires an active CIEL source and one active Standard target';
+    END IF;
+END $_$;
+
+-- Remove redundant legacy overrides with identical mapping sets and dates.
+-- Preserve sources with current manual decisions.
+WITH legacy AS (
+    SELECT c.*, COALESCE((
+        SELECT min(r.valid_start_date)
+        FROM concept src
+        JOIN concept_relationship r ON r.concept_id_1 = src.concept_id
+        JOIN concept dst ON dst.concept_id = r.concept_id_2
+        WHERE src.vocabulary_id = c.vocabulary_id_1 AND src.concept_code = c.concept_code_1
+          AND dst.vocabulary_id = c.vocabulary_id_2 AND dst.concept_code = c.concept_code_2
+          AND r.relationship_id = c.relationship_id AND r.invalid_reason IS NULL
+          AND DATE '2026-11-25' BETWEEN r.valid_start_date AND r.valid_end_date
+    ), DATE '2026-11-25') AS automatic_start
+    FROM concept_relationship_manual c
+    WHERE c.vocabulary_id_1 = 'CIEL'
+      AND c.relationship_id IN ('Maps to','Maps to value')
+      AND NOT EXISTS (
+          SELECT 1 FROM concept_relationship_manual_updated a
+          WHERE a.concept_code_1 = c.concept_code_1 AND a.vocabulary_id_1 = 'CIEL'
+      )
+), redundant AS (
+    SELECT DISTINCT c.concept_code_1
+    FROM legacy c
+    WHERE NOT EXISTS (
+        SELECT 1 FROM legacy m
+        WHERE m.concept_code_1 = c.concept_code_1 AND (
+            m.relationship_id <> 'Maps to' OR m.invalid_reason IS NOT NULL
+            OR m.valid_end_date IS DISTINCT FROM DATE '2099-12-31'
+            OR m.valid_start_date IS DISTINCT FROM m.automatic_start
+            OR NOT EXISTS (
+                SELECT 1 FROM maps_for_load_stage r
+                WHERE r.source_code = m.concept_code_1 AND r.rank_num IN (1,2)
+                  AND (r.target_concept_code,r.target_vocabulary_id,r.relationship_id)
+                    = (m.concept_code_2,m.vocabulary_id_2,m.relationship_id)
+            )
+        )
+    ) AND NOT EXISTS (
+        SELECT 1 FROM maps_for_load_stage r
+        WHERE r.source_code = c.concept_code_1 AND r.rank_num IN (1,2)
+          AND NOT EXISTS (
+              SELECT 1 FROM legacy m
+              WHERE (m.concept_code_1,m.concept_code_2,m.vocabulary_id_2,m.relationship_id)
+                = (r.source_code,r.target_concept_code,r.target_vocabulary_id,r.relationship_id)
+          )
+    )
 )
--- Retire CIEL manual relationships, only if we have a non-NULL snapshot date
-UPDATE concept_relationship_manual AS crm
+DELETE FROM concept_relationship_manual c
+USING redundant d
+WHERE c.vocabulary_id_1 = 'CIEL' AND c.concept_code_1 = d.concept_code_1
+  AND c.relationship_id = 'Maps to';
+
+-- Deprecate explicitly rejected manual relationships.
+UPDATE concept_relationship_manual c
 SET invalid_reason = 'D',
-    valid_end_date  = b.valid_end_date
-FROM snapshot_date AS b
-WHERE crm.vocabulary_id_1 = 'CIEL'
-  AND b.valid_end_date IS NOT NULL
-      AND NOT EXISTS (SELECT 1 --do not deprecate mapping if the same exists in the current manual file
-                    FROM concept_relationship_manual_updated rl
-                    WHERE rl.concept_code_1 = crm.concept_code_1 -- the same source_code is mapped
-                        AND rl.concept_code_2 = crm.concept_code_2 -- to the same concept_code
-                        AND rl.vocabulary_id_2 = crm.vocabulary_id_2 -- of the same vocabulary
-                        AND rl.relationship_id = crm.relationship_id -- with the same relationship
-                        AND rl.vocabulary_id_1 = 'CIEL')
-; -- 80
+    valid_end_date = GREATEST(c.valid_start_date, LEAST(c.valid_end_date, DATE '2026-11-25' - 1))
+FROM concept_relationship_manual_updated a
+WHERE c.vocabulary_id_1 = 'CIEL' AND c.invalid_reason IS NULL AND a.invalid_reason = 'D'
+  AND (a.concept_code_1,a.concept_code_2,a.vocabulary_id_1,a.vocabulary_id_2,a.relationship_id)
+    = (c.concept_code_1,c.concept_code_2,c.vocabulary_id_1,c.vocabulary_id_2,c.relationship_id);
 
---4. Insert new manual mappings (present in concept_relationship_manual_updated but not yet stored in concept_relationship_manual)
-WITH snapshot_date AS (
-    -- Determine the effective start date for this refresh
-    SELECT MAX(
-             to_date(
-               regexp_replace(btrim(version), '^[vV]', ''),  -- strip leading v/V if present
-               'YYYY-MM-DD'
-             )
-           ) AS start_date
-    FROM sources.ciel_source_versions
-    WHERE NULLIF(btrim(version), '') ~* '^v?\d{4}-\d{2}-\d{2}$'  -- only version-like strings
-),
+-- Reactivate approved relationships with a new validity period.
+UPDATE concept_relationship_manual c
+SET valid_start_date = DATE '2026-11-25', valid_end_date = DATE '2099-12-31', invalid_reason = NULL
+FROM concept_relationship_manual_updated a
+WHERE (a.concept_code_1,a.concept_code_2,a.vocabulary_id_1,a.vocabulary_id_2,a.relationship_id)
+    = (c.concept_code_1,c.concept_code_2,c.vocabulary_id_1,c.vocabulary_id_2,c.relationship_id)
+  AND NULLIF(a.invalid_reason,'') IS NULL AND
+      (c.invalid_reason IS NOT NULL OR DATE '2026-11-25' NOT BETWEEN c.valid_start_date AND c.valid_end_date);
 
-mapping AS (
-    -- New mappings from the refreshed manual file, restricted to Standard targets
-    SELECT DISTINCT
-        a.concept_code_1        AS concept_code_1,
-        a.concept_code_2        AS concept_code_2,
-        a.vocabulary_id_1       AS vocabulary_id_1,
-        a.vocabulary_id_2       AS vocabulary_id_2,
-        a.relationship_id       AS relationship_id,
-        sd.start_date           AS valid_start_date, -- refresh date as start
-        DATE '2099-12-31'       AS valid_end_date, -- open-ended validity
-        NULL::varchar           AS invalid_reason -- all new mappings are valid
-    FROM concept_relationship_manual_updated a
-    JOIN concept c
-      ON c.concept_code   = a.concept_code_2
-     AND c.vocabulary_id  = a.vocabulary_id_2
-     AND c.standard_concept = 'S'
-    CROSS JOIN snapshot_date sd
-)
-
-INSERT INTO concept_relationship_manual (
-    concept_code_1,
-    concept_code_2,
-    vocabulary_id_1,
-    vocabulary_id_2,
-    relationship_id,
-    valid_start_date,
-    valid_end_date,
-    invalid_reason
-)
-SELECT
-    m.concept_code_1,
-    m.concept_code_2,
-    m.vocabulary_id_1,
-    m.vocabulary_id_2,
-    m.relationship_id,
-    m.valid_start_date,
-    m.valid_end_date,
-    m.invalid_reason
-FROM mapping m
-WHERE NOT EXISTS (
-    -- Do not insert if the exact same manual mapping already exists
-    SELECT 1
-    FROM concept_relationship_manual x
-    WHERE x.concept_code_1  = m.concept_code_1
-      AND x.concept_code_2  = m.concept_code_2
-      AND x.vocabulary_id_1 = m.vocabulary_id_1
-      AND x.vocabulary_id_2 = m.vocabulary_id_2
-      AND x.relationship_id = m.relationship_id
-); -- 509
+INSERT INTO concept_relationship_manual
+    (concept_code_1,concept_code_2,vocabulary_id_1,vocabulary_id_2,relationship_id,
+     valid_start_date,valid_end_date,invalid_reason)
+SELECT a.concept_code_1,a.concept_code_2,a.vocabulary_id_1,a.vocabulary_id_2,a.relationship_id,
+       a.valid_start_date, a.valid_end_date, NULL
+FROM concept_relationship_manual_updated a
+WHERE NULLIF(a.invalid_reason,'') IS NULL
+  AND NOT EXISTS (
+      SELECT 1 FROM concept_relationship_manual c
+      WHERE (a.concept_code_1,a.concept_code_2,a.vocabulary_id_1,a.vocabulary_id_2,a.relationship_id)
+          = (c.concept_code_1,c.concept_code_2,c.vocabulary_id_1,c.vocabulary_id_2,c.relationship_id)
+  );

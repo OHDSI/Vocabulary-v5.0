@@ -1,7 +1,23 @@
--- NULL reads HEAD, preserving the existing interface. 'latest' resolves once to
--- a concrete latest release; an explicit release is recommended for repeatability.
--- The whole call is transactional: any HTTP/schema/completeness error rolls back
--- all data changes, including TRUNCATE. Do not catch and suppress these errors.
+/**************************************************************************
+* Copyright 2016 Observational Health Data Sciences and Informatics (OHDSI)
+*
+* Licensed under the Apache License, Version 2.0 (the "License");
+* you may not use this file except in compliance with the License.
+* You may obtain a copy of the License at
+*
+* http://www.apache.org/licenses/LICENSE-2.0
+*
+* Unless required by applicable law or agreed to in writing, software
+* distributed under the License is distributed on an "AS IS" BASIS,
+* WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+* See the License for the specific language governing permissions and
+* limitations under the License.
+*
+* Author: Denys Kaduk
+* Date: 2025, 2026
+**************************************************************************/
+-- NULL selects HEAD; 'latest' resolves to a published release. Use an explicit release for reproducibility.
+-- Source loading is transactional; errors roll back the complete load.
 CREATE OR REPLACE FUNCTION sources.load_ciel_all(
   p_token text,
   p_source_version text DEFAULT NULL,
@@ -36,6 +52,16 @@ BEGIN
     RAISE EXCEPTION 'OCL returned source version % instead of %', v_source->>'version', v_source_version;
   END IF;
 
+  IF v_source_version IS NOT NULL AND upper(v_source_version) <> 'HEAD' THEN
+    IF lower(v_source->>'released') IS DISTINCT FROM 'true'
+       OR lower(v_source->>'retired') IS DISTINCT FROM 'false'
+    THEN RAISE EXCEPTION 'OCL version % is not an active published release', v_source_version;
+    END IF;
+    IF NOT p_clear THEN
+      RAISE EXCEPTION 'A pinned OCL release requires a clean snapshot, not a non-clearing merge';
+    END IF;
+  END IF;
+
   IF p_clear THEN
     TRUNCATE sources.ciel_concepts, sources.ciel_concept_names,
       sources.ciel_concept_descriptions, sources.ciel_concept_retired_history,
@@ -57,8 +83,7 @@ BEGIN
   WHERE d.pulled_at = v_result.started_at;
   RETURN NEXT;
 
-  -- Preserve OCL latest_source_version. pulled_source_version records the actual
-  -- requested snapshot; HEAD must not be relabelled as an arbitrary release.
+  -- Preserve OCL version metadata and record the requested snapshot.
   SELECT * INTO STRICT v_result FROM sources.load_ciel_mappings('full', NULL, 100, 0.2, v_source_version);
   IF v_result.mappings_upserted = 0 THEN RAISE EXCEPTION 'OCL returned no CIEL mappings'; END IF;
   step := 'mappings'; rows_processed := v_result.mappings_upserted;

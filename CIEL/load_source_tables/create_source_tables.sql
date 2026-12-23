@@ -12,13 +12,14 @@
 * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 * See the License for the specific language governing permissions and
 * limitations under the License.
-* 
-* Authors: Denys Kaduk, Polina Talapova
-* Date: 2025
+*
+* Author: Denys Kaduk
+* Date: 2025, 2026
 **************************************************************************/
 
--- extact list of versions
-DROP TABLE IF EXISTS SOURCES.ciel_source_versions;
+CREATE SCHEMA IF NOT EXISTS sources;
+
+-- Source versions
 CREATE TABLE IF NOT EXISTS sources.ciel_source_versions (
   version                text PRIMARY KEY,     -- e.g., "v2025-10-19"
   id                     text,
@@ -48,7 +49,6 @@ CREATE TABLE IF NOT EXISTS sources.ciel_source_versions (
 );
 
 -- Concepts
-DROP TABLE IF EXISTS SOURCES.ciel_concepts;
 CREATE TABLE IF NOT EXISTS sources.ciel_concepts (
   id                   text PRIMARY KEY,          -- "id" as source_code
   uuid                 text,
@@ -82,13 +82,12 @@ CREATE TABLE IF NOT EXISTS sources.ciel_concepts (
   extras               jsonb,
   names                jsonb,       -- all names
   descriptions         jsonb,       -- all descriptions
-  property             jsonb,       -- all properies
-  raw                  jsonb,       -- full JSON for debug
+  property             jsonb,       -- all properties
+  raw                  jsonb,       -- full source JSON
   pulled_at            timestamptz DEFAULT now()
 );
 
 -- Normalized Names with all locales
-DROP TABLE IF EXISTS SOURCES.ciel_concept_names;
 CREATE TABLE IF NOT EXISTS sources.ciel_concept_names (
   concept_id         text NOT NULL,
   uuid               text,
@@ -102,11 +101,10 @@ CREATE TABLE IF NOT EXISTS sources.ciel_concept_names (
   checksum           text,
   raw                jsonb,
   pulled_at          timestamptz DEFAULT now(),
-  CONSTRAINT ciel_concept_names_v3_pk PRIMARY KEY (concept_id, locale, name)
+  CONSTRAINT ciel_concept_names_v1_pk PRIMARY KEY (concept_id, locale, name)
 );
 
 -- Mappings
-DROP TABLE IF EXISTS SOURCES.ciel_mappings;
 CREATE TABLE IF NOT EXISTS sources.ciel_mappings (
   url                   text PRIMARY KEY,          -- canonical URL
   id                    text,
@@ -158,13 +156,78 @@ CREATE TABLE IF NOT EXISTS sources.ciel_mappings (
   pulled_at             timestamptz DEFAULT now()
 );
 
--- retired concepts version and deate extraction
-DROP TABLE IF EXISTS SOURCES.ciel_concept_retired_history;
+-- First observed retirement of a concept version
 CREATE TABLE IF NOT EXISTS sources.ciel_concept_retired_history (
 	concept_id text NOT NULL,
 	retired_since_version text NULL,
 	retired_since_on timestamptz NULL,
 	raw jsonb NULL,
 	pulled_at timestamptz NULL DEFAULT now(),
-	CONSTRAINT ciel_concept_retired_history_pkey PRIMARY KEY (concept_id)
+	CONSTRAINT ciel_concept_retired_history_pkey_1 PRIMARY KEY (concept_id)
 );
+
+ALTER TABLE sources.ciel_source_versions
+  ADD COLUMN IF NOT EXISTS short_code text,
+  ADD COLUMN IF NOT EXISTS name text,
+  ADD COLUMN IF NOT EXISTS canonical_url text,
+  ADD COLUMN IF NOT EXISTS source_type text,
+  ADD COLUMN IF NOT EXISTS released boolean,
+  ADD COLUMN IF NOT EXISTS retired boolean,
+  ADD COLUMN IF NOT EXISTS previous_version_url text,
+  ADD COLUMN IF NOT EXISTS match_algorithms jsonb,
+  ADD COLUMN IF NOT EXISTS external_exports jsonb;
+
+ALTER TABLE sources.ciel_concepts
+  ADD COLUMN IF NOT EXISTS retire_reason text,
+  ADD COLUMN IF NOT EXISTS source_url text,
+  ADD COLUMN IF NOT EXISTS owner_name text,
+  ADD COLUMN IF NOT EXISTS version_created_on timestamptz,
+  ADD COLUMN IF NOT EXISTS version_created_by text,
+  ADD COLUMN IF NOT EXISTS version_updated_on timestamptz,
+  ADD COLUMN IF NOT EXISTS version_updated_by text,
+  ADD COLUMN IF NOT EXISTS previous_version_url text,
+  ADD COLUMN IF NOT EXISTS source_versions jsonb,
+  ADD COLUMN IF NOT EXISTS collection_versions jsonb,
+  ADD COLUMN IF NOT EXISTS pulled_source_version text;
+
+ALTER TABLE sources.ciel_concept_names
+  ADD COLUMN IF NOT EXISTS retired boolean,
+  ADD COLUMN IF NOT EXISTS retire_reason text;
+
+ALTER TABLE sources.ciel_mappings
+  ADD COLUMN IF NOT EXISTS retire_reason text,
+  ADD COLUMN IF NOT EXISTS to_concept_name_resolved text,
+  ADD COLUMN IF NOT EXISTS previous_version_url text,
+  ADD COLUMN IF NOT EXISTS source_versions jsonb,
+  ADD COLUMN IF NOT EXISTS collection_versions jsonb,
+  ADD COLUMN IF NOT EXISTS pulled_source_version text;
+
+ALTER TABLE sources.ciel_concept_retired_history
+  ADD COLUMN IF NOT EXISTS retired_concept_version text,
+  ADD COLUMN IF NOT EXISTS retire_reason text,
+  ADD COLUMN IF NOT EXISTS source_versions jsonb;
+
+CREATE TABLE IF NOT EXISTS sources.ciel_concept_descriptions (
+  concept_id text NOT NULL,
+  description_key text NOT NULL,
+  uuid text,
+  description text,
+  external_id text,
+  type text,
+  locale text,
+  locale_preferred boolean,
+  description_type text,
+  checksum text,
+  retired boolean,
+  retire_reason text,
+  raw jsonb,
+  pulled_at timestamptz DEFAULT now(),
+  PRIMARY KEY (concept_id, description_key)
+);
+
+-- Views expose current names and descriptions.
+CREATE OR REPLACE VIEW sources.ciel_concept_names_active AS
+SELECT * FROM sources.ciel_concept_names WHERE NOT COALESCE(retired, false);
+
+CREATE OR REPLACE VIEW sources.ciel_concept_descriptions_active AS
+SELECT * FROM sources.ciel_concept_descriptions WHERE NOT COALESCE(retired, false);
